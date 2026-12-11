@@ -49,6 +49,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private volatile int requestedHz;
     private static final float DEFAULT_ASPECT = 1170f / 2532f;
     private static final int MAX_FINGERS = 5;
+    /** How near the top or bottom edge, in mm of this screen's glass, a finger comes down to be taken for one coming in over it. */
+    private static final float RIM_MM = 5f;
     /** Android caps system back-gesture exclusion to 200 dp vertically per edge. */
     private static final float GESTURE_EXCLUSION_HEIGHT_DP = 200f;
     private static final float GESTURE_EXCLUSION_WIDTH_DP = 48f;
@@ -446,6 +448,27 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return android.os.Build.VERSION.SDK_INT >= 34 ? e.getHistoricalEventTimeNanos(h) : e.getHistoricalEventTime(h) * 1000000L;
     }
 
+    /**
+     * Of a finger's first sample: the top or bottom edge where it came down this close to it.
+     * iOS goes Home, opens Control Center and so on only for a finger that comes in over the
+     * edge, as an iPhone's glass reports one: at its rim (ikernel takes 2 mm of the panel for
+     * that). Android's screens report a finger's first contact further in: an S25 Ultra 50 to
+     * 65 px of 3120 above the bottom, 3 mm, and iOS took the swipe Home that began there for
+     * one on the content. How far in depends on the glass, not on iOS's panel, so the band is
+     * in mm of this screen. 5 mm of it are within the safe areas iOS keeps clear of controls
+     * (the Home indicator's, the status bar's) on any phone's screen.
+     */
+    private float atRim(float py) {
+        android.util.DisplayMetrics m = getResources().getDisplayMetrics();
+        float dpi = m.ydpi >= 100 && m.ydpi <= 1000 ? m.ydpi : m.densityDpi;  // some report no ydpi
+        float band = RIM_MM / 25.4f * dpi;
+        synchronized (lock) {
+            if (py >= screen.bottom - band) return screen.bottom;
+            if (py <= screen.top + band) return screen.top;
+            return py;
+        }
+    }
+
     private void send(long nanos, int finger, int phase, float px, float py) {
         float x, y;
         synchronized (lock) {
@@ -580,7 +603,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             case MotionEvent.ACTION_POINTER_DOWN: {
                 int i = e.getActionIndex();
                 int f = fingerOf(e.getPointerId(i), true);
-                if (f >= 0) send(timeOf(e), f, PanelLink.DOWN, e.getX(i), e.getY(i));
+                if (f >= 0) send(timeOf(e), f, PanelLink.DOWN, e.getX(i), atRim(e.getY(i)));
                 break;
             }
             case MotionEvent.ACTION_MOVE:
