@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <csignal>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -202,9 +203,9 @@ static void* sem_waiter(void* arg) {
 static bool sem_round(int n, void (*then)(uint32_t sem), int success, int terminated) {
   SemWaits w{ipc::semaphore_create(0), {0}, {0}, {0}};
   pthread_t t[4];
-  for (int i = 0; i < n; ++i) pthread_create(&t[i], nullptr, sem_waiter, &w);
-  // Nothing says from outside that a thread is asleep in the wait.
-  usleep(2000);
+  for (int i = 0; i < n; ++i)
+    if (pthread_create(&t[i], nullptr, sem_waiter, &w) != 0) fatal("msgtest: no thread");
+  while (ipc::semaphore_waiters(w.sem) < n) usleep(50);
   then(w.sem);
   for (int i = 0; i < n; ++i) pthread_join(t[i], nullptr);
   return w.success == success && w.terminated == terminated && w.other == 0;
@@ -253,6 +254,36 @@ int main() {
                    "semaphore signaled once, then destroyed: one of two waiters succeeds");
   check_sem_rounds(2, [](uint32_t sem) { ipc::semaphore_destroy(sem); }, 0, 2,
                    "semaphore destroyed: its waiters are terminated");
+
+  // A POSIX signal ends the wait, and a semaphore's signal after it is for the next one.
+  {
+    struct sigaction sa {};
+    sa.sa_handler = [](int) {};  // no SA_RESTART
+    sigaction(SIGUSR2, &sa, nullptr);
+    static uint32_t sem;
+    static std::atomic<bool> done;
+    int bad = 0;
+    for (int i = 0; i < 100; ++i) {
+      sem = ipc::semaphore_create(0);
+      done = false;
+      pthread_t t;
+      if (pthread_create(&t, nullptr, [](void*) -> void* {
+            uint64_t r = ipc::semaphore_wait(sem, 3000000000ll);
+            done = true;
+            return reinterpret_cast<void*>(r);
+          }, nullptr) != 0)
+        fatal("msgtest: no thread");
+      while (ipc::semaphore_waiters(sem) < 1) usleep(50);
+      // Again until it is done: the first may come before the thread is asleep.
+      while (!done) { pthread_kill(t, SIGUSR2); usleep(50); }
+      void* r;
+      pthread_join(t, &r);
+      ipc::semaphore_signal(sem, false);
+      bad += reinterpret_cast<uint64_t>(r) != 14 || ipc::semaphore_wait(sem, 0) != 0;
+      ipc::semaphore_destroy(sem);
+    }
+    check(bad == 0, "a wait interrupted by a POSIX signal is aborted, and the next takes the semaphore's");
+  }
 
   // Batched port-ready notification and receive_into queue state.
   {

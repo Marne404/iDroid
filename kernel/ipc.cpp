@@ -2024,17 +2024,25 @@ uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns) {
         return 0;
       }
       if (!p->used || !p->alive) return 37;  // KERN_TERMINATED: destroyed, and no signal for this one
-      // A signal (a POSIX one) ends the wait, as it does XNU's abortable one: the caller gets
-      // KERN_ABORTED (EINTR) rather than sleeping out the timeout. Not where the semaphore's
-      // came first, which would be lost on it.
-      if (interrupted) return 14;  // KERN_ABORTED
+      if (interrupted) return 14;  // KERN_ABORTED: the wake before it was for another waiter
       if (timeout_ns >= 0 && (left = deadline - now()) <= 0) return 49;
       seq = p->seq.load(std::memory_order_relaxed);
       p->waiters.fetch_add(1, std::memory_order_relaxed);
     }
     shm::wait(&p->seq, seq, left, &interrupted);
     p->waiters.fetch_sub(1, std::memory_order_relaxed);
+    // A signal (a POSIX one) ends the wait, as it does XNU's abortable one: the caller gets
+    // KERN_ABORTED (EINTR) rather than sleeping out the timeout. Only where the semaphore had
+    // been signaled or destroyed by then is there an answer to look for first; what comes
+    // after the interruption is for the other waiters.
+    if (interrupted && p->seq.load(std::memory_order_acquire) == seq) return 14;  // KERN_ABORTED
   }
+}
+
+int semaphore_waiters(uint32_t name) {
+  IpcHold h;
+  Port* p = semaphore_port(name);
+  return p ? static_cast<int>(p->waiters.load(std::memory_order_relaxed)) : -1;
 }
 
 // Eventlinks (os_eventlink: the real-time threads of Core Audio's out-of-process converters):
