@@ -76,6 +76,9 @@ uint64_t eventlink_wait(uint32_t name, uint64_t* count, bool signal, int64_t tim
 // A new kernel-object port (thread, semaphore, ...) with a send right in the task's
 // space; returns its name.
 uint32_t kobject_port(mig::Kobj kind, uint64_t data);
+// A send right to the one port of the registry entry `node` (kernel/iokit.cpp's index); returns
+// its name, which a task that has one already keeps.
+uint32_t io_object_port(uint32_t node);
 // Ends the kernel object of this task that `name` stands for (a thread, a semaphore).
 void kobject_destroy(uint32_t name);
 // The kernel object behind a name (kNone if it is not one).

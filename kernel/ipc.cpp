@@ -178,6 +178,9 @@ struct Task {
   bool ever_used;               // slot has been allocated at least once
 };
 
+// Registry entries that have one port each (an iPhone's registry has a few thousand).
+constexpr uint32_t kMaxIoObjects = 8192;
+
 struct Ipc {
   shm::Lock lock;
   uint32_t port_hi;             // one past highest port id ever allocated (1..kMaxPorts)
@@ -186,6 +189,7 @@ struct Ipc {
   uint32_t task_hi;             // one past highest task slot ever allocated
   uint32_t host_port, host_priv_port, clock_port;
   uint32_t host_special[64];  // host special ports set by launchd (port ids, a send right each)
+  uint64_t io_object[kMaxIoObjects];  // the port of each registry entry, by its node: a port_key (0: none yet)
   uint32_t port_free_q[kMaxPorts];  // O(1) FIFO reuse maximizes reuse distance (avoids send-once/queued ABA)
   Port ports[kMaxPorts];
   Task tasks[kMaxTasks];
@@ -1914,6 +1918,27 @@ uint32_t kobject_port(mig::Kobj kind, uint64_t data) {
   return insert(id, R_SEND);
 }
 
+// A registry entry has one port, as on XNU (iokit_make_object_port), for whoever asks and
+// however often: a task that looks one up again gets the name it has, with one more reference.
+// Apps look the same services up over and over and forget IOObjectRelease; with a new port for
+// each lookup one such app used up the port table, which is the whole system's.
+static uint32_t io_object_id(uint64_t node) {
+  uint32_t id = node < kMaxIoObjects ? port_for_key(g->io_object[node]) : 0;
+  if (!id) {  // the first holder, or the last one before gave it up and the port went
+    id = alloc_port(Kind::kKobj);
+    g->ports[id].kobj = mig::Kobj::kIoObject;
+    g->ports[id].kobj_data = node;
+    if (node < kMaxIoObjects) g->io_object[node] = port_key(id);
+  }
+  g->ports[id].srights++;  // the caller's
+  return id;
+}
+
+uint32_t io_object_port(uint32_t node) {
+  IpcHold h;
+  return insert(io_object_id(node), R_SEND);
+}
+
 // The kernel object `name` stands for is gone (a thread ended, a semaphore was destroyed):
 // its port dies, and the names tasks have for it become dead names.
 void kobject_destroy(uint32_t name) {
@@ -2576,10 +2601,7 @@ uint64_t io_interest_create(uint32_t wake_port, uint64_t service_node) {
   if (!wake || wake->dead_urefs || (!wake->recv && !wake->send_urefs) ||
       g->ports[wake->port].kind != Kind::kNormal) return 0;
   g->ports[wake->port].srights++;
-  const uint32_t service = alloc_port(Kind::kKobj);
-  g->ports[service].kobj = mig::Kobj::kIoObject;
-  g->ports[service].kobj_data = service_node;
-  g->ports[service].srights = 1;
+  const uint32_t service = io_object_id(service_node);
   const uint32_t id = alloc_port(Kind::kKobj);
   Port& notifier = g->ports[id];
   notifier.kobj = mig::Kobj::kIoInterest;

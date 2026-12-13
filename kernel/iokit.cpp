@@ -1122,7 +1122,7 @@ void release_fast_path(Connection& c) {
 
 uint32_t object_port(int node) {
   if (node < 0) return 0;
-  return ipc::kobject_port(Kobj::kIoObject, static_cast<uint64_t>(node));
+  return ipc::io_object_port(static_cast<uint32_t>(node));
 }
 
 uint32_t iterator_port(std::vector<int> items) {

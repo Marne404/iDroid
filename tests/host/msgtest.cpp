@@ -195,6 +195,26 @@ int main() {
   Received phys = roundtrip(port, 0, 64);  // MACH_MSG_PHYSICAL_COPY
   check(phys.deallocate == 0, "physical copy: receiver keeps it");
 
+  // A registry entry's port: one, whoever looks it up, until its last reference goes.
+  {
+    uint32_t a = ipc::io_object_port(7), b = ipc::io_object_port(7), c = ipc::io_object_port(8);
+    uint64_t node = 0;
+    check(a && a == b, "registry entry looked up again: the same name");
+    check(c && c != a, "another entry: another name");
+    check(ipc::kobject_of(b, &node) == mig::Kobj::kIoObject && node == 7, "the name is the entry's");
+    ipc::port_deallocate(a);
+    check(ipc::kobject_of(a, &node) == mig::Kobj::kIoObject, "released once, a reference is left");
+    ipc::port_deallocate(a);
+    check(ipc::kobject_of(a, nullptr) == mig::Kobj::kNone, "released twice, the name is gone");
+    uint32_t d = ipc::io_object_port(7);
+    check(d && ipc::kobject_of(d, &node) == mig::Kobj::kIoObject && node == 7, "looked up after that: a port again");
+    // More lookups without a release than the table has ports (65536): fatal() ends this test
+    // where each takes one.
+    bool same = true;
+    for (int i = 0; i < 100000; ++i) same &= ipc::io_object_port(7) == d;
+    check(same, "100000 lookups without a release: still the one name");
+  }
+
   // A watcher wins the race with failed-spawn cleanup. The parent then
   // attempts to tear down the same slot after another child has taken it.
   int first = ipc::task_create_for_spawn(101, ipc::current_task());
