@@ -184,6 +184,39 @@ static Received roundtrip(uint32_t port, uint32_t copy, uint32_t payload_size) {
   return got;
 }
 
+// Semaphore waiters woken in another thread, and the semaphore's end right after. Each round
+// starts `n` threads waiting on a new semaphore, runs `then` once all of them are asleep in the
+// wait, and counts what the waits returned.
+struct SemWaits {
+  uint32_t sem;
+  std::atomic<int> success, terminated, other;
+};
+
+static void* sem_waiter(void* arg) {
+  SemWaits& w = *static_cast<SemWaits*>(arg);
+  uint64_t r = ipc::semaphore_wait(w.sem, 3000000000ll);
+  (r == 0 ? w.success : r == 37 ? w.terminated : w.other)++;
+  return nullptr;
+}
+
+static bool sem_round(int n, void (*then)(uint32_t sem), int success, int terminated) {
+  SemWaits w{ipc::semaphore_create(0), {0}, {0}, {0}};
+  pthread_t t[4];
+  for (int i = 0; i < n; ++i) pthread_create(&t[i], nullptr, sem_waiter, &w);
+  // Nothing says from outside that a thread is asleep in the wait.
+  usleep(2000);
+  then(w.sem);
+  for (int i = 0; i < n; ++i) pthread_join(t[i], nullptr);
+  return w.success == success && w.terminated == terminated && w.other == 0;
+}
+
+static void check_sem_rounds(int n, void (*then)(uint32_t sem), int success, int terminated, const char* what) {
+  int bad = 0;
+  for (int i = 0; i < 100; ++i) bad += !sem_round(n, then, success, terminated);
+  if (bad) fprintf(stderr, "%d of 100 rounds differ: ", bad);
+  check(bad == 0, what);
+}
+
 int main() {
   shm::init();
   ipc::init(static_cast<int32_t>(getpid()));
@@ -209,6 +242,17 @@ int main() {
     if (next >= 0) ipc::task_destroy(next, 102);
     check(ipc::pid_of_task(next) == -1, "current owner can retire task");
   }
+
+  // A signal has given the wait its answer by the time the semaphore is destroyed, whether or
+  // not the waiter has run since. Only who was not signaled is terminated.
+  check_sem_rounds(1, [](uint32_t sem) { ipc::semaphore_signal(sem, false); ipc::semaphore_destroy(sem); }, 1, 0,
+                   "semaphore signaled, then destroyed: the waiter succeeds");
+  check_sem_rounds(3, [](uint32_t sem) { ipc::semaphore_signal(sem, true); ipc::semaphore_destroy(sem); }, 3, 0,
+                   "semaphore signaled for all, then destroyed: every waiter succeeds");
+  check_sem_rounds(2, [](uint32_t sem) { ipc::semaphore_signal(sem, false); ipc::semaphore_destroy(sem); }, 1, 1,
+                   "semaphore signaled once, then destroyed: one of two waiters succeeds");
+  check_sem_rounds(2, [](uint32_t sem) { ipc::semaphore_destroy(sem); }, 0, 2,
+                   "semaphore destroyed: its waiters are terminated");
 
   // Batched port-ready notification and receive_into queue state.
   {
