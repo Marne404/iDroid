@@ -519,8 +519,9 @@ func touch(path string) error {
 // and /var/boot and move the old ones there; deleting them is left to CacheDelete's
 // deleted_helper, when space runs short. A phone starts again every few weeks, iDroid's
 // system whenever the app does, and each start added four directories that stayed. Only from
-// before a boot: nothing in them is of use by then.
-func clearSetAside(root string) error {
+// before a boot: nothing in them is of use by then. What cannot be deleted is said on stderr and
+// left for the next time: the system boots with it as well.
+func clearSetAside(root string) {
 	var errs []error
 	for _, d := range []string{"private/var/dirs_cleaner", "private/var/mobile/dirs_cleaner"} {
 		dir := filepath.Join(root, d)
@@ -538,7 +539,9 @@ func clearSetAside(root string) error {
 			}
 		}
 	}
-	return errors.Join(errs...)
+	if err := errors.Join(errs...); err != nil {
+		fmt.Fprintln(os.Stderr, "fwprep: dirs_cleaner not emptied:", err)
+	}
 }
 
 func dataCmd(args []string) error {
@@ -560,5 +563,6 @@ func dataCmd(args []string) error {
 	if err := prepareData(*root, *ikernel, *lockscreen); err != nil {
 		return err
 	}
-	return clearSetAside(*root)
+	clearSetAside(*root)
+	return nil
 }

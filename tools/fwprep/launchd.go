@@ -702,5 +702,6 @@ func jobCmd(args []string) error {
 		return err
 	}
 	// The app runs this before every boot.
-	return clearSetAside(*root)
+	clearSetAside(*root)
+	return nil
 }

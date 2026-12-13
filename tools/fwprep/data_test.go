@@ -438,9 +438,7 @@ func TestClearSetAside(t *testing.T) {
 		t.Fatal(err)
 	}
 	// No dirs_cleaner yet, as on a Data volume that has not booted.
-	if err := clearSetAside(root); err != nil {
-		t.Fatalf("without the directory: %v", err)
-	}
+	clearSetAside(root)
 	v := filepath.Join(root, "private/var")
 	for _, d := range []string{"dirs_cleaner/4V", "dirs_cleaner/xp/powerlog", "mobile/dirs_cleaner/aB", "tmp/now"} {
 		if err := os.MkdirAll(filepath.Join(v, d), 0o700); err != nil {
@@ -453,9 +451,7 @@ func TestClearSetAside(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Join(v, "dirs_cleaner/4V/link")); err != nil {
 		t.Fatal(err)
 	}
-	if err := clearSetAside(root); err != nil {
-		t.Fatalf("clearSetAside: %v", err)
-	}
+	clearSetAside(root)
 	for _, d := range []string{"dirs_cleaner", "mobile/dirs_cleaner"} {
 		left, err := os.ReadDir(filepath.Join(v, d))
 		if err != nil || len(left) != 0 {
@@ -481,10 +477,32 @@ func TestClearSetAsideLink(t *testing.T) {
 	if err := os.Symlink(other, filepath.Join(root, "private/var/dirs_cleaner")); err != nil {
 		t.Fatal(err)
 	}
-	if err := clearSetAside(root); err != nil {
-		t.Fatal(err)
-	}
+	clearSetAside(root)
 	if _, err := os.Stat(filepath.Join(other, "dir")); err != nil {
 		t.Errorf("deleted through the link: %v", err)
+	}
+}
+
+// One that cannot be deleted keeps neither the others nor the boot.
+func TestClearSetAsideUndeletable(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root deletes it all the same")
+	}
+	root := t.TempDir()
+	dir := filepath.Join(root, "private/var/dirs_cleaner")
+	for _, d := range []string{"aa/kept", "bb/gone"} {
+		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(filepath.Join(dir, "aa"), 0o555); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(filepath.Join(dir, "aa"), 0o755)
+	if err := jobCmd([]string{"-root", root}); err != nil {
+		t.Fatalf("fwprep job fails with it: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "bb")); !os.IsNotExist(err) {
+		t.Errorf("the one after it is still there: %v", err)
 	}
 }
