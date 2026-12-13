@@ -3,6 +3,7 @@
 #include "memobj.h"
 
 #include <fcntl.h>
+#include <linux/futex.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -109,17 +110,16 @@ struct LocalGuard {
   ~LocalGuard() { g_local_lock.clear(std::memory_order_release); }
 };
 
-// Recently realized remote mappings and CoW ranges made writable. Allows a peer thread whose first-access
+// Per-process record of recently realized remote mappings. Allows a peer thread whose first-access
 // SIGSEGV arrived before realization completed to retry once even after the pending slot is freed,
 // while still letting genuine protection faults report SIGSEGV on the immediate second fault.
-struct CompletedMapping {
+struct CompletedRemote {
   uint64_t lo, hi;
   uint64_t gen;  // 0 = empty
-  int access;    // PROT_READ for a remote realization, PROT_WRITE for a CoW writer
 };
 
-constexpr int kCompletedMapping = 64;
-CompletedMapping g_completed[kCompletedMapping];
+constexpr int kCompletedRemote = 64;
+CompletedRemote g_completed[kCompletedRemote];
 uint32_t g_completed_next = 0;
 uint64_t g_completed_gen = 0;
 std::atomic_flag g_completed_lock = ATOMIC_FLAG_INIT;
@@ -130,20 +130,20 @@ struct CompletedGuard {
   ~CompletedGuard() { g_completed_lock.clear(std::memory_order_release); }
 };
 
-void record_completed_mapping(uint64_t lo, uint64_t hi, int access) {
+void record_completed_remote(uint64_t lo, uint64_t hi) {
   CompletedGuard cg;
   uint64_t gen = ++g_completed_gen;
-  CompletedMapping& slot = g_completed[g_completed_next++ % kCompletedMapping];
+  CompletedRemote& slot = g_completed[g_completed_next++ % kCompletedRemote];
   if (slot.gen == 0) g_completed_count.fetch_add(1, std::memory_order_relaxed);
-  slot = {lo, hi, gen, access};
+  slot = {lo, hi, gen};
 }
 
-void invalidate_completed_mapping(uint64_t u0, uint64_t u1, int prot = PROT_NONE) {
+void invalidate_completed_remote(uint64_t u0, uint64_t u1) {
   if (g_completed_count.load(std::memory_order_relaxed) == 0) return;
   CompletedGuard cg;
-  for (int i = 0; i < kCompletedMapping; ++i) {
-    CompletedMapping& s = g_completed[i];
-    if (s.gen == 0 || (s.access & prot) || s.hi <= u0 || s.lo >= u1) continue;
+  for (int i = 0; i < kCompletedRemote; ++i) {
+    CompletedRemote& s = g_completed[i];
+    if (s.gen == 0 || s.hi <= u0 || s.lo >= u1) continue;
     if (u0 <= s.lo && u1 >= s.hi) {
       s = {};
       g_completed_count.fetch_sub(1, std::memory_order_relaxed);
@@ -155,23 +155,23 @@ void invalidate_completed_mapping(uint64_t u0, uint64_t u1, int prot = PROT_NONE
       uint64_t right_hi = s.hi;
       uint64_t gen = s.gen;
       s.hi = u0;
-      int idx = static_cast<int>(g_completed_next++ % kCompletedMapping);
-      if (idx == i) idx = static_cast<int>(g_completed_next++ % kCompletedMapping);
-      CompletedMapping& right = g_completed[idx];
+      int idx = static_cast<int>(g_completed_next++ % kCompletedRemote);
+      if (idx == i) idx = static_cast<int>(g_completed_next++ % kCompletedRemote);
+      CompletedRemote& right = g_completed[idx];
       if (right.gen == 0) g_completed_count.fetch_add(1, std::memory_order_relaxed);
-      right = {u1, right_hi, gen, s.access};
+      right = {u1, right_hi, gen};
     }
   }
 }
 
-bool retry_completed_mapping(uint64_t fault_addr, int access) {
+bool retry_completed_remote(uint64_t fault_addr) {
   if (g_completed_count.load(std::memory_order_relaxed) == 0) return false;
   uint64_t best_gen = 0;
   {
     CompletedGuard cg;
-    for (int i = 0; i < kCompletedMapping; ++i) {
-      const CompletedMapping& s = g_completed[i];
-      if (s.access == access && s.gen > best_gen && fault_addr >= s.lo && fault_addr < s.hi) best_gen = s.gen;
+    for (int i = 0; i < kCompletedRemote; ++i) {
+      const CompletedRemote& s = g_completed[i];
+      if (s.gen > best_gen && fault_addr >= s.lo && fault_addr < s.hi) best_gen = s.gen;
     }
   }
   if (best_gen == 0) return false;
@@ -196,9 +196,11 @@ bool wait_remote_slot(const RemoteMap& rm) {
   return rm.state.load(std::memory_order_acquire) != 2;
 }
 
+// A range that becomes writable again does so before its slot goes: on_write_fault() takes no lock
+// where it counts no cow_ro slot, and whoever counts none must find the memory writable.
 inline void erase_slot_locked(int i) {
   if (i < 0 || i >= g_local_used) return;
-  if (g_local[i].cow_ro) g_cow_count.fetch_sub(1, std::memory_order_relaxed);
+  if (g_local[i].cow_ro) g_cow_count.fetch_sub(1, std::memory_order_release);
   --g_local_used;
   if (i < g_local_used) g_local[i] = g_local[g_local_used];
   g_local[g_local_used] = {};
@@ -901,8 +903,8 @@ void commit_cow_guard(uint64_t addr, uint64_t len, int idx, int fd, int orig_pro
   int ro_prot = orig_prot & ~PROT_WRITE;
   void* r = mmap(reinterpret_cast<void*>(addr), len, ro_prot, MAP_PRIVATE | MAP_FIXED, fd, 0);
   if (r == MAP_FAILED) {
+    if ((orig_prot & PROT_WRITE) && mprotect(reinterpret_cast<void*>(addr), len, orig_prot) != 0) return;
     erase_slot_locked(slot);
-    if (orig_prot & PROT_WRITE) mprotect(reinterpret_cast<void*>(addr), len, orig_prot);
     return;
   }
   g_local[slot].entry_id = idx;
@@ -915,8 +917,8 @@ void abort_cow_guard(uint64_t addr, uint64_t len) {
   for (int i = 0; i < g_local_used; ++i) {
     if (g_local[i].lo == addr && g_local[i].hi == addr + len && g_local[i].entry_id == 0 && g_local[i].cow_ro) {
       int orig = g_local[i].orig_prot;
+      if ((orig & PROT_WRITE) && mprotect(reinterpret_cast<void*>(addr), len, orig) != 0) return;
       erase_slot_locked(i);
-      if (orig & PROT_WRITE) mprotect(reinterpret_cast<void*>(addr), len, orig);
       return;
     }
   }
@@ -1054,33 +1056,43 @@ void port_gone(uint64_t index) {
 }
 
 bool on_write_fault(uint64_t addr) {
-  // Several threads can have taken the same protection fault before any
-  // handler runs. Check for a completed change under the same lock as the
-  // first writer, even when it removed the very last CoW guard.
+  if (g_cow_count.load(std::memory_order_acquire) == 0) return false;
   LocalGuard lg;
   for (int i = 0; i < g_local_used; ++i) {
     LocalMap& m = g_local[i];
     if (m.cow_ro && addr >= m.lo && addr < m.hi) {
       if (!(m.orig_prot & PROT_WRITE)) return false;
-      uint64_t lo = m.lo, hi = m.hi;
-      int prot = m.orig_prot;
-      if (mprotect(reinterpret_cast<void*>(lo), hi - lo, prot) != 0) return false;
-      record_completed_mapping(lo, hi, PROT_WRITE);
+      if (mprotect(reinterpret_cast<void*>(m.lo), m.hi - m.lo, m.orig_prot) != 0) return false;
       erase_slot_locked(i);
       return true;
     }
   }
-  return retry_completed_mapping(addr, PROT_WRITE);
+  return false;
+}
+
+// Whether the word at `addr` can be written as things are now, asked of the host without changing
+// it: FUTEX_WAKE_OP ORs 0 into it atomically, and fails with EFAULT where a store would fault.
+// It is the one futex call for that; it has nobody to wake.
+static bool writable_now(uint64_t addr) {
+  static uint32_t nobody;
+  const int saved = errno;
+  const long r = syscall(SYS_futex, &nobody, FUTEX_WAKE_OP | FUTEX_PRIVATE_FLAG, 0, 0,
+                         reinterpret_cast<uint32_t*>(addr & ~3ull), FUTEX_OP(FUTEX_OP_OR, 0, FUTEX_OP_CMP_EQ, 0x800));
+  errno = saved;
+  return r >= 0;
 }
 
 bool handle_write_fault(int sig, int si_code, uint64_t pc, uint64_t addr) {
   if (sig != SIGSEGV) return false;
   // Android 4.19 kernels with CONFIG_SPECULATIVE_PAGE_FAULT report multi-threaded write
-  // permission faults as SEGV_MAPERR instead of SEGV_ACCERR. A delayed fault on a
-  // recently restored mapping can retry once. Unmap invalidates that record.
+  // permission faults as SEGV_MAPERR instead of SEGV_ACCERR; on_write_fault() only matches
+  // tracked writable CoW ranges (and unmap/mprotect drop them), so genuine unmapped faults
+  // still fall through.
   if (si_code != SEGV_ACCERR && si_code != SEGV_MAPERR) return false;
   if (pc == addr) return false;
-  return on_write_fault(addr);
+  // No record of the range: another thread's write may have restored it while this one was on its
+  // way here. The store then goes again, as it would on XNU, whose fault finds the map changed.
+  return on_write_fault(addr) || writable_now(addr);
 }
 
 bool prepare_write(uint64_t addr, uint64_t len) {
@@ -1092,10 +1104,7 @@ bool prepare_write(uint64_t addr, uint64_t len) {
   for (int i = g_local_used - 1; i >= 0; --i) {
     LocalMap& m = g_local[i];
     if (m.cow_ro && (m.orig_prot & PROT_WRITE) && m.lo < hi && m.hi > addr) {
-      uint64_t mlo = m.lo, mhi = m.hi;
-      int prot = m.orig_prot;
-      if (mprotect(reinterpret_cast<void*>(mlo), mhi - mlo, prot) != 0) continue;
-      record_completed_mapping(mlo, mhi, PROT_WRITE);
+      if (mprotect(reinterpret_cast<void*>(m.lo), m.hi - m.lo, m.orig_prot) != 0) continue;
       erase_slot_locked(i);
       changed = true;
     }
@@ -1170,14 +1179,14 @@ void on_unmap(uint64_t addr, uint64_t len) {
           rm.state.store(1, std::memory_order_release);
         } else {
           if (realize_remote_map(eid, m0, m1 - m0, offset, prot, copy, imm))
-            record_completed_mapping(m0, m1, PROT_READ);
+            record_completed_remote(m0, m1);
           rm.state.store(0, std::memory_order_release);
           port_gone(static_cast<uint64_t>(eid));
         }
       }
     }
+    invalidate_completed_remote(u0, u1);
   }
-  invalidate_completed_mapping(u0, u1);
   if (g_local_count.load(std::memory_order_relaxed) == 0) return;
   LocalGuard lg;
   remove_overlap_locked(u0, u1);
@@ -1189,8 +1198,8 @@ void on_protect(uint64_t addr, uint64_t len, int new_prot) {
   // write_code restores RX. Stop rewriting as soon as a mapping requests
   // any other protection, even if there are no CoW mappings to update.
   if (new_prot != (PROT_READ | PROT_EXEC)) isa_compat::forget(addr, len);
-  if (!(new_prot & PROT_READ) || !(new_prot & PROT_WRITE))
-    invalidate_completed_mapping(addr, addr + len, new_prot);
+  if (!(new_prot & PROT_READ) && addr < kRemoteHi && addr + len > kRemoteLo)
+    invalidate_completed_remote(addr, addr + len);
   if (g_local_count.load(std::memory_order_relaxed) == 0) return;
   uint64_t lo = addr, hi = addr + len;
   LocalGuard lg;
@@ -2018,7 +2027,7 @@ bool on_remote_fault(uint64_t fault_addr) {
       uint64_t offset = rm.offset;
       int prot = rm.prot;
       bool ok = realize_remote_map(eid, m0, len, offset, prot, rm.copy, rm.immutable);
-      if (ok) record_completed_mapping(m0, m1, PROT_READ);
+      if (ok) record_completed_remote(m0, m1);
       // Release the pending slot's reference now that the live VMA (or failure) owns the outcome.
       rm.state.store(0, std::memory_order_release);
       port_gone(static_cast<uint64_t>(eid));
@@ -2029,7 +2038,7 @@ bool on_remote_fault(uint64_t fault_addr) {
   // A peer thread may have finished realizing the mapping and cleared its pending slot before
   // we entered this handler. Allow a single retry for that completed mapping generation; a second
   // fault on the same page and generation is a genuine protection fault and returns false.
-  return retry_completed_mapping(fault_addr, PROT_READ);
+  return retry_completed_remote(fault_addr);
 }
 
 }  // namespace idroid::memobj

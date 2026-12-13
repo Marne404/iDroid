@@ -65,8 +65,8 @@ int zero(uint64_t addr, uint64_t size);
 // CONFIG_SPECULATIVE_PAGE_FAULT, while rejecting instruction-fetch and user-sent signals)
 // and delegates to on_write_fault(). If `addr` lies in a write-protected CoW snapshot range
 // whose logical protection includes PROT_WRITE, restores writable protection (letting Linux
-// MAP_PRIVATE CoW duplicate only touched pages) and returns true. Another writer already
-// faulting on that range can retry once after the first removed the guard.
+// MAP_PRIVATE CoW duplicate only touched pages) and returns true. handle_write_fault() returns
+// true as well where the address can be written by now: another thread was first.
 bool on_write_fault(uint64_t addr);
 bool handle_write_fault(int sig, int si_code, uint64_t pc, uint64_t addr);
 

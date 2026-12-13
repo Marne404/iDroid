@@ -206,6 +206,23 @@ static void* cow_peer_thread(void* arg) {
   return nullptr;
 }
 
+// One of several threads that write into one copy at the same time, each in a page of its own.
+struct CowWriterArgs {
+  pthread_barrier_t* start;
+  uint64_t addr;
+  std::atomic<int>* refused;
+};
+
+static void* cow_writer_thread(void* arg) {
+  auto* a = static_cast<CowWriterArgs*>(arg);
+  pthread_barrier_wait(a->start);
+  g_jmp_armed = 1;
+  if (sigsetjmp(g_jmp, 1) == 0) *reinterpret_cast<volatile uint8_t*>(a->addr) = 0xA5;
+  else a->refused->fetch_add(1);
+  g_jmp_armed = 0;
+  return nullptr;
+}
+
 struct PeerRetryArgs {
   uint64_t addr;
   bool first_retry;
@@ -525,23 +542,16 @@ int main() {
     check(!memobj::handle_write_fault(SIGSEGV, SEGV_MAPERR, 0x100000000ull, unmapped_va),
           "handle_write_fault rejects unmapped address");
 
-    // Both writers faulted before the first one restored the entire range.
-    // The second one may be on a different page, after the last guard is gone.
-    auto delayed = [](void* ptr) -> void* {
-      uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
-      bool once = memobj::handle_write_fault(SIGSEGV, SEGV_ACCERR, 0x100000000ull, addr);
-      bool twice = memobj::handle_write_fault(SIGSEGV, SEGV_ACCERR, 0x100000000ull, addr);
-      return once && !twice ? ptr : nullptr;
-    };
-    pthread_t writer;
-    void* page = reinterpret_cast<void*>(src_va + vm::kPage);
-    if (pthread_create(&writer, nullptr, delayed, page)) fatal("cannot start delayed writer");
-    void* result = nullptr;
-    pthread_join(writer, &result);
-    check(result == page, "late CoW writer retries exactly once");
+    // A late writer on another page of the restored range finds it writable after the last
+    // guard is gone; once the mapping is actually read-only, handle_write_fault rejects it.
+    check(memobj::handle_write_fault(SIGSEGV, SEGV_ACCERR, 0x100000000ull, src_va + vm::kPage),
+          "handle_write_fault accepts late fault on restored CoW page");
+    check(mprotect(src, cow_len, PROT_READ) == 0, "protect restored CoW range read-only");
     memobj::on_protect(src_va, cow_len, PROT_READ);
     check(!memobj::handle_write_fault(SIGSEGV, SEGV_ACCERR, 0x100000000ull, src_va),
-          "a new read-only protection cancels the CoW retry");
+          "handle_write_fault rejects read-only page");
+    check(mprotect(src, cow_len, PROT_READ | PROT_WRITE) == 0, "restore CoW src writable");
+    memobj::on_protect(src_va, cow_len, PROT_READ | PROT_WRITE);
 
     // 9b. Real multi-threaded SIGSEGV write fault through shared handle_write_fault().
     memset(src, 0x5A, cow_len);
@@ -577,6 +587,35 @@ int main() {
     g_jmp_armed = 0;
     check(caught_unmapped && g_cow_write_faults.load(std::memory_order_relaxed) == 1,
           "multi-threaded write to unmapped page still delivers SIGSEGV");
+
+    // 9c. Several threads write into the copy at once (vImage fills an image from as many as there
+    // are processors). The first to fault makes the range writable; the others, already in their
+    // faults, find it so and no record of it any more, and write as well. In every other round the
+    // source is written to first: the copy is then the only range on record, and with it goes the
+    // last, after which a fault no longer looks under the lock.
+    {
+      constexpr int kWriters = 4, kRounds = 500;
+      std::atomic<int> refused{0};
+      int lost = 0;
+      for (int round = 0; round < kRounds; ++round) {
+        memset(src, 0x5A, cow_len);
+        if (memobj::vm_copy(src_va, cow_len, dst_va) != 0) fatal("CoW vm_copy for writers");
+        if (round & 1) *reinterpret_cast<volatile uint8_t*>(src_va) = 0x5A;
+        pthread_barrier_t start;
+        pthread_barrier_init(&start, nullptr, kWriters);
+        pthread_t t[kWriters];
+        CowWriterArgs args[kWriters];
+        for (int i = 0; i < kWriters; ++i) {
+          args[i] = {&start, dst_va + i * vm::kPage, &refused};
+          if (pthread_create(&t[i], nullptr, cow_writer_thread, &args[i]) != 0) fatal("cannot start CoW writer");
+        }
+        for (int i = 0; i < kWriters; ++i) pthread_join(t[i], nullptr);
+        pthread_barrier_destroy(&start);
+        for (int i = 0; i < kWriters; ++i) lost += dp[i * vm::kPage] != 0xA5 || sp[i * vm::kPage] != 0x5A;
+      }
+      if (refused || lost) fprintf(stderr, "%d of %d writes refused, %d lost\n", refused.load(), kRounds * kWriters, lost);
+      check(refused == 0 && lost == 0, "threads that write into a copy at once all do");
+    }
 
     stop_peer.store(true, std::memory_order_release);
     pthread_join(peer, nullptr);
