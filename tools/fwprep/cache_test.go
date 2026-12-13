@@ -10,6 +10,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 )
@@ -41,7 +42,7 @@ var pauthCases = []struct {
 	{"ldraa x0, [x1, #256]!: no LDR takes it", 0xF8220C20, 0},
 	{"xpacd x17", 0xDAC147F1, insnNop},
 	{"xpaci x0: left (Options.NoPauth)", 0xDAC143E0, 0},
-	{"pacga x0, x1, x2: left", 0x9AC23020, 0},
+	{"pacga x0, x1, x2: left (Options.SoftPacga)", 0x9AC23020, 0},
 	{"fjcvtzs w0, d1: left", 0x1E7E0020, 0},
 	{"pacibsp: a hint, left", 0xD503237F, 0},
 	{"ret", 0xD65F03C0, 0},
@@ -634,5 +635,158 @@ func TestCPUOverlay(t *testing.T) {
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatal("stale CPU overlay remains")
+	}
+}
+
+// PACGA becomes the UDF that names its registers only with Options.SoftPacga.
+func TestRewriteCodeSoftPacga(t *testing.T) {
+	for _, c := range []struct{ insn, udf uint32 }{
+		{0x9AC23020, 0x8820}, // pacga x0, x1, x2
+		{0x9AD133FE, 0xC7FE}, // pacga x30, xzr, x17
+		{0x9ADF3020, 0xFC20}, // pacga x0, x1, sp
+	} {
+		for _, o := range []Options{{}, {SoftPacga: true}} {
+			b, m := pauthImage("/usr/lib/libobjc.A.dylib")
+			off := m.foff + 0x1000
+			binary.LittleEndian.PutUint32(b[off:], c.insn)
+			want := c.insn
+			if o.SoftPacga {
+				want = c.udf
+			}
+			rewriteCode(b, m, o)
+			if got := binary.LittleEndian.Uint32(b[off:]); got != want {
+				t.Errorf("%+v: %#08x became %#08x, want %#08x", o, c.insn, got, want)
+			}
+		}
+	}
+}
+
+func TestCoresDiffer(t *testing.T) {
+	const a, b = 0xd4d45480 << 32, 0xee31d2fc << 32
+	for _, c := range []struct {
+		name   string
+		cores  []coreCode
+		differ bool
+		is     string
+	}{
+		{"nothing known", nil, false, ""},
+		{"one answer, cpu 2 to 6 not asked", []coreCode{{0, a, false}, {1, a, false}, {7, a, false}}, false, "cpu 0-1 d4d45480, cpu 7 d4d45480"},
+		{"all trap", []coreCode{{0, 0, true}, {1, 0, true}}, false, "cpu 0-1 traps"},
+		{"two core types", []coreCode{{0, a, false}, {1, a, false}, {2, b, false}}, true, "cpu 0-1 d4d45480, cpu 2 ee31d2fc"},
+		{"a code of 0 and a trap", []coreCode{{0, 0, false}, {1, 0, true}}, true, "cpu 0 00000000, cpu 1 traps"},
+	} {
+		if got := coresDiffer(c.cores); got != c.differ {
+			t.Errorf("%s: %v, want %v", c.name, got, c.differ)
+		}
+		if got := describeCores(c.cores); got != c.is {
+			t.Errorf("%s: %q, want %q", c.name, got, c.is)
+		}
+	}
+}
+
+// Every core this test may use answers, one way or the other (on an arm64 Linux or Android).
+func TestPacgaByCore(t *testing.T) {
+	cores := pacgaByCore()
+	t.Logf("PACGA: %q", describeCores(cores))
+	if want := runtime.GOARCH == "arm64" && runtime.GOOS != "darwin"; want != (len(cores) > 0) {
+		t.Errorf("%d cores answered on %s/%s", len(cores), runtime.GOOS, runtime.GOARCH)
+	}
+}
+
+// Where the cores do not agree on PACGA, a cache that has it is rewritten before a boot, once, in
+// the images that have it, and nothing else is looked at. Where they agree it stays.
+func TestRefreshSoftPacga(t *testing.T) {
+	const pacgaInsn, udfInsn = 0x9AC23020, 0x8820
+	agree := func() []coreCode { return []coreCode{{0, 1 << 32, false}, {1, 1 << 32, false}} }
+	differ := func() []coreCode { return []coreCode{{0, 1 << 32, false}, {1, 2 << 32, false}} }
+	root := t.TempDir()
+	dir := filepath.Join(root, "private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Without a cache there is nothing to do, and no stamp: the install to come makes it so.
+	stamp := filepath.Join(root, "System/Library/Caches/idroid/soft-pacga.version")
+	if err := refreshSoftPacga(root, differ); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(stamp); !os.IsNotExist(err) {
+		t.Fatalf("stamped without a cache: %v", err)
+	}
+	// The main file's image table has both images; each is in a file of its own.
+	put := func(b []byte, off int, v uint32) { binary.LittleEndian.PutUint32(b[off:], v) }
+	file := func(name, image string) []byte {
+		b, m := pauthImage(image)
+		copy(b, "dyld_v1  arm64e")
+		put(b, 0x10, 0x200) // mappingOffset, mappingCount
+		put(b, 0x14, 1)
+		binary.LittleEndian.PutUint64(b[0x200:], m.addr)
+		binary.LittleEndian.PutUint64(b[0x208:], m.size)
+		binary.LittleEndian.PutUint64(b[0x210:], m.foff)
+		put(b, 0x218, 5)
+		put(b, 0x21C, 5)
+		put(b, int(m.foff)+0x1000, pacgaInsn)
+		put(b, int(m.foff)+0x2000, pacgaInsn) // data
+		if err := os.WriteFile(filepath.Join(dir, name), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	main := file("dyld_shared_cache_arm64e", "/usr/lib/libother.dylib")
+	_, m := pauthImage("")
+	put(main, 0x1C0, 0x300) // imagesOffset, imagesCount
+	put(main, 0x1C4, 2)
+	const other = 0x100000000
+	binary.LittleEndian.PutUint64(main[0x300:], m.addr+other)
+	put(main, 0x318, 0x400)
+	copy(main[0x400:], "/usr/lib/libother.dylib\x00")
+	binary.LittleEndian.PutUint64(main[0x320:], m.addr)
+	put(main, 0x338, 0x440)
+	copy(main[0x440:], pacgaImages[0]+"\x00")
+	binary.LittleEndian.PutUint64(main[0x200:], m.addr+other)
+	if err := os.WriteFile(filepath.Join(dir, "dyld_shared_cache_arm64e"), main, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	file("dyld_shared_cache_arm64e.01", pacgaImages[0])
+
+	at := func(name string, off uint64) uint32 {
+		b, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return binary.LittleEndian.Uint32(b[m.foff+off:])
+	}
+	for _, cores := range []func() []coreCode{agree, func() []coreCode { return nil }} {
+		if err := refreshSoftPacga(root, cores); err != nil {
+			t.Fatal(err)
+		}
+		if got := at("dyld_shared_cache_arm64e.01", 0x1000); got != pacgaInsn {
+			t.Errorf("libobjc's PACGA is %#08x though no cores differ", got)
+		}
+		if _, err := os.Stat(stamp); !os.IsNotExist(err) {
+			t.Errorf("stamped though no cores differ: %v", err)
+		}
+	}
+	if err := refreshSoftPacga(root, differ); err != nil {
+		t.Fatal(err)
+	}
+	if got := at("dyld_shared_cache_arm64e.01", 0x1000); got != udfInsn {
+		t.Errorf("libobjc's PACGA is %#08x, want %#08x", got, udfInsn)
+	}
+	if got := at("dyld_shared_cache_arm64e.01", 0x2000); got != pacgaInsn {
+		t.Errorf("libobjc's data changed: %#08x", got)
+	}
+	if got := at("dyld_shared_cache_arm64e", 0x1000); got != pacgaInsn {
+		t.Errorf("an image not listed changed: %#08x", got)
+	}
+	if b, err := os.ReadFile(stamp); err != nil || string(b) != softPacgaVersion {
+		t.Fatalf("stamp %q, %v", b, err)
+	}
+	// Stamped: not done again.
+	file("dyld_shared_cache_arm64e.01", pacgaImages[0])
+	if err := refreshSoftPacga(root, differ); err != nil {
+		t.Fatal(err)
+	}
+	if got := at("dyld_shared_cache_arm64e.01", 0x1000); got != pacgaInsn {
+		t.Errorf("done again though stamped: %#08x", got)
 	}
 }

@@ -117,6 +117,13 @@ uint64_t generic_code(uint64_t pointer, uint64_t modifier) {
   return (v0 ^ v1 ^ v2 ^ v3) & 0xffffffff00000000ull;
 }
 
+// PACGA Xd, Xn, Xm|SP.
+bool generic_pac(mcontext_t& m, unsigned rm, unsigned rn, unsigned rd) {
+  if (rd != 31) m.regs[rd] = generic_code(rn == 31 ? 0 : m.regs[rn], rm == 31 ? m.sp : m.regs[rm]);
+  m.pc += 4;
+  return true;
+}
+
 // ---- traps replaced by plain instructions ----
 //
 // Each instruction the processor lacks costs a signal and its return, some microseconds, every
@@ -298,7 +305,8 @@ void init() {
   g_generic_pac = !(hwcap & HWCAP_PACG);
   g_rcpc = !(hwcap & HWCAP_LRCPC);
   g_sha3 = !(hwcap & HWCAP_SHA3);
-  if (g_generic_pac && getrandom(g_generic_key.data(), sizeof g_generic_key, 0) != sizeof g_generic_key)
+  // (also where the processor has PACGA: the shared cache may ask for it all the same, see emulate())
+  if (getrandom(g_generic_key.data(), sizeof g_generic_key, 0) != sizeof g_generic_key)
     fatal("cannot initialize software PACGA key");
   if (g_jscvt || g_address_pac || g_generic_pac || g_rcpc || g_sha3)
     ILOG(kLoad, "software ARM64 instructions:%s%s%s%s%s", g_jscvt ? " JSCVT" : "",
@@ -363,20 +371,18 @@ bool emulate(ucontext_t* uc) {
     m.pc += 4;
     return true;
   }
+  // PACGA where fwprep found the host's cores to disagree on it: UDF #(1<<15 | m<<10 | n<<5 | d), in
+  // the shared cache alone (tools/fwprep/cache.go: Options.SoftPacga).
+  if ((insn & 0xffff8000u) == 0x8000u && m.pc >= vm::kSharedRegionBase && m.pc < vm::kAllocHint)
+    return generic_pac(m, (insn >> 10) & 31, (insn >> 5) & 31, insn & 31);
   if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_sha3) return false;
   if (plain_forms::plain_form(insn, lacks()) && rewrite_page(m.pc)) return true;
   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u)
     return jscvt(m, insn);
   if (g_sha3 && (insn & 0xff000000u) == 0xce000000u)
     return sha3(m, insn);
-  if (g_generic_pac && (insn & 0xffe0fc00u) == 0x9ac03000u) {
-    const unsigned rd = insn & 31;
-    const unsigned rn = (insn >> 5) & 31;
-    const unsigned rm = (insn >> 16) & 31;
-    if (rd != 31) m.regs[rd] = generic_code(rn == 31 ? 0 : m.regs[rn], rm == 31 ? m.sp : m.regs[rm]);
-    m.pc += 4;
-    return true;
-  }
+  if (g_generic_pac && (insn & 0xffe0fc00u) == 0x9ac03000u)
+    return generic_pac(m, (insn >> 16) & 31, (insn >> 5) & 31, insn & 31);
   if (g_rcpc && (insn & 0x3ffffc00u) == 0x38bfc000u)
     return ldapr(m, insn);
   if (g_address_pac && address_pac(m, insn)) return true;

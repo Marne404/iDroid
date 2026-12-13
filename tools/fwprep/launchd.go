@@ -695,6 +695,9 @@ func jobCmd(args []string) error {
 	if err := refreshCachePatches(*root); err != nil {
 		return err
 	}
+	if err := refreshSoftPacga(*root, pacgaByCore); err != nil {
+		return err
+	}
 	if !isWatch(*root) {
 		// Wi-Fi registration can retry next boot. A damaged preferences
 		// file must not prevent DNS registration or the CPU overlay refresh.
