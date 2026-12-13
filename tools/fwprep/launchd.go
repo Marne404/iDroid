@@ -698,5 +698,9 @@ func jobCmd(args []string) error {
 	if err := ensureOwnJobs(*root); err != nil {
 		return err
 	}
-	return saveCPUOverlay(filepath.Join(*root, "private/preboot/Cryptexes/OS", iosCacheDir))
+	if err := saveCPUOverlay(filepath.Join(*root, "private/preboot/Cryptexes/OS", iosCacheDir)); err != nil {
+		return err
+	}
+	// The app runs this before every boot.
+	return clearSetAside(*root)
 }

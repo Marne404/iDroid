@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"crypto/rand"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -513,6 +514,33 @@ func touch(path string) error {
 	return os.Chtimes(path, now, now)
 }
 
+// clearSetAside deletes what earlier boots left in dirs_cleaner. At every boot launchd has
+// /usr/libexec/dirs_cleaner put new directories in the place of /tmp, /var/run, /var/mobile/tmp
+// and /var/boot and move the old ones there; deleting them is left to CacheDelete's
+// deleted_helper, when space runs short. A phone starts again every few weeks, iDroid's
+// system whenever the app does, and each start added four directories that stayed. Only from
+// before a boot: nothing in them is of use by then.
+func clearSetAside(root string) error {
+	var errs []error
+	for _, d := range []string{"private/var/dirs_cleaner", "private/var/mobile/dirs_cleaner"} {
+		dir := filepath.Join(root, d)
+		// A link is not followed: its target is a path of the guest's, not the host's.
+		if st, err := os.Lstat(dir); err != nil || !st.IsDir() {
+			continue
+		}
+		old, err := os.ReadDir(dir)
+		if err != nil {
+			errs = append(errs, err)
+		}
+		for _, e := range old {
+			if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
 func dataCmd(args []string) error {
 	fl := flag.NewFlagSet("data", flag.ExitOnError)
 	root := fl.String("root", "", "the root")
@@ -529,5 +557,8 @@ func dataCmd(args []string) error {
 	if *ikernel == "" {
 		usage()
 	}
-	return prepareData(*root, *ikernel, *lockscreen)
+	if err := prepareData(*root, *ikernel, *lockscreen); err != nil {
+		return err
+	}
+	return clearSetAside(*root)
 }
