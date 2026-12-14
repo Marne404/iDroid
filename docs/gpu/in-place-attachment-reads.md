@@ -201,8 +201,19 @@ and already stay on GMEM on Adreno 840 (verified 0 errors in standalone testing)
 - **`DontCare → CLEAR`**: On tiled GPUs, `LOAD_OP_CLEAR` is an on-chip tile clear with no
   external memory read; on direct-mode paths UBWC fast-clear keeps the cost low.
 - **`VK_EXT_rasterization_order_attachment_access`**: Only active on own-inputs subpasses
-  and pipelines, serializing only pixels covered by overlapping triangles within a single
-  draw (required for Metal semantics).
+  and on the pipelines in them whose fragment function reads an input attachment,
+  serializing only pixels covered by overlapping triangles within a single draw (required
+  for Metal semantics). A pipeline that reads none does without the flag. It matters since
+  nearly every pass on Qualcomm's driver has the own-inputs form: on an Adreno 830
+  (`0800.64.8`) six full-screen layers of 256 × 256 cells took 11.5 ms with the flag and
+  5.7 ms without, and a frame of iOS 27's Mercury wallpaper, a mesh that reads no
+  attachment, 22.4 ms and 6.4 ms.
+- **The barrier after a draw without that flag**: the driver does not always order such a
+  draw's writes before the reads of a later draw that has it. In a pass of two colours, 48 × 48
+  pixels gave every texel wrong, 300 × 300 none. So the first read after one or more of them
+  records one `BY_REGION` barrier (`in_place_unflagged`), which cost nothing measurable; reads
+  after draws that all have the flag record none, as before. WebKit's paths depend on it: they
+  add their coverage up with blending, and another pipeline reads it.
 - **`!self.drew` barrier**: At most one on-chip `BY_REGION` barrier per own-inputs pass.
 
 ### Optional Future Bandwidth Optimization: `TRANSIENT_ATTACHMENT`
