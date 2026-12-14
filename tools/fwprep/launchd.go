@@ -692,7 +692,7 @@ func jobCmd(args []string) error {
 	if err := pruneLaunchdCache(*root); err != nil {
 		return err
 	}
-	if err := refreshWatchCachePatches(*root); err != nil {
+	if err := refreshCachePatches(*root); err != nil {
 		return err
 	}
 	if err := ensureOwnJobs(*root); err != nil {

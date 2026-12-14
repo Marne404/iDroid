@@ -384,9 +384,9 @@ func TestDisableDaemonsPreservesExistingOnFailure(t *testing.T) {
 	}
 }
 
-// A watch's root gets its cache's patches of this version once; a phone's root is left alone,
-// and so is a watch's root that has no cache yet.
-func TestWatchCachePatchesAreRefreshedOnce(t *testing.T) {
+// A root gets its cache's patches of this version once, a phone's where its cache is (the OS
+// cryptex) and a watch's too; a root that has no cache yet is left alone.
+func TestCachePatchesAreRefreshedOnce(t *testing.T) {
 	mk := func(product string, cache bool) string {
 		root := t.TempDir()
 		cs := filepath.Join(root, "System/Library/CoreServices")
@@ -402,6 +402,9 @@ func TestWatchCachePatchesAreRefreshedOnce(t *testing.T) {
 		}
 		if cache {
 			dir := filepath.Join(root, "System/Library/Caches/com.apple.dyld")
+			if product == "iPhone OS" {
+				dir = filepath.Join(root, "private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld")
+			}
 			if err := os.MkdirAll(dir, 0o755); err != nil {
 				t.Fatal(err)
 			}
@@ -421,13 +424,14 @@ func TestWatchCachePatchesAreRefreshedOnce(t *testing.T) {
 		cache   bool
 		want    string
 	}{
-		{"iPhone OS", true, ""},
+		{"iPhone OS", false, ""},
+		{"iPhone OS", true, phoneCachePatchVersion},
 		{"Watch OS", false, ""},
 		{"Watch OS", true, watchCachePatchVersion},
 	} {
 		root := mk(c.product, c.cache)
 		for i := 0; i < 2; i++ {
-			if err := refreshWatchCachePatches(root); err != nil {
+			if err := refreshCachePatches(root); err != nil {
 				t.Fatalf("%s cache=%v: %v", c.product, c.cache, err)
 			}
 		}
