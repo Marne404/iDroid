@@ -1,0 +1,130 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# For this fork's check/** branches only (build/ci/ci.sh makes them, one throwaway commit on top
+# of a branch under work): metal2vulkan's own tests with gpu/patches as the branch has them
+# (head) and as main has them (base), and what fails in one alone.
+name: Check
+
+on:
+  push:
+    branches: ['check/**']
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  SRC: work/src/metal2vulkan
+
+jobs:
+  tests:
+    name: ${{ matrix.os }} ${{ matrix.side }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, macos-26]
+        side: [base, head]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 200
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: The patches of main
+        if: matrix.side == 'base'
+        run: |
+          base=$(cat .github/check-base)
+          git rm -rq gpu/patches && git checkout -q "$base" -- gpu/patches gpu/sources.lock
+      - name: Sources
+        run: |
+          scripts/gpu-sources.sh metal2vulkan
+          git -C $SRC log --format='%h %s' -3
+          cd $SRC && rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: work/src/metal2vulkan
+          shared-key: ${{ matrix.os }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Tools (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy llvm spirv-tools libvulkan1
+          free -g; nproc; df -h .
+      - name: Tools (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install -q llvm spirv-tools
+          echo "/opt/homebrew/opt/llvm/bin" >> "$GITHUB_PATH"
+          xcodebuild -version
+          xcrun metal-as --version || xcodebuild -downloadComponent MetalToolchain
+          xcrun metal-as --version || echo "::warning::no metal-as: the .air.ll fixtures are skipped"
+          sysctl hw.memsize hw.ncpu
+      # A test that fails is for the comparison; a build that fails ends the job.
+      - name: Tests without a device
+        run: |
+          set +e
+          mkdir -p "$RUNNER_TEMP/out"
+          sets="-p metal2vulkan -p metal2vulkan-air -p metal2vulkan-runtime -p metal2vulkan-devtools -p metal2vulkan-harness"
+          [ "$RUNNER_OS" = Linux ] && sets="$sets -p metal2vulkan-validation -p metal2vulkan-conformance"
+          (cd $SRC && cargo nextest run --no-fail-fast $sets --all-features \
+            --status-level fail --final-status-level fail --failure-output final) > "$RUNNER_TEMP/out/plain.log" 2>&1
+          rc=$?
+          tail -60 "$RUNNER_TEMP/out/plain.log"
+          [ $rc = 0 ] || [ $rc = 100 ]
+      - name: Golden hashes as this side gives them (macOS)
+        if: runner.os == 'macOS' && !cancelled()
+        continue-on-error: true
+        run: |
+          cd $SRC
+          cargo nextest run -p metal2vulkan --all-features --run-ignored ignored-only -E 'test(bless_golden_hashes)' || true
+          git diff --stat
+          cp crates/metal2vulkan/tests/golden_hashes.tsv "$RUNNER_TEMP/out/"
+          git diff > "$RUNNER_TEMP/out/golden.diff"
+      - name: The software GPU's image, kept between runs (Linux)
+        if: runner.os == 'Linux' && !cancelled()
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/m2v-lavapipe-image
+          key: lavapipe-image-${{ hashFiles('work/src/metal2vulkan/scripts/lavapipe-image/pin') }}
+      - name: The runtime's tests on the software GPU (Linux)
+        if: runner.os == 'Linux' && !cancelled()
+        env:
+          RUSTFLAGS: --cfg m2v_cpu_icd
+        run: |
+          set +e
+          cd $SRC
+          scripts/lavapipe-image/lavapipe-image ensure || exit 1
+          cargo nextest archive -p metal2vulkan-runtime --all-features --archive-file "$RUNNER_TEMP/icd.tar.zst" || exit 1
+          echo 'binary_id(=metal2vulkan-runtime)' > "$RUNNER_TEMP/filter"
+          scripts/lavapipe-image/lavapipe-image nextest "$RUNNER_TEMP/icd.tar.zst" "$RUNNER_TEMP/filter" --no-fail-fast \
+            --status-level fail --final-status-level fail --failure-output final > "$RUNNER_TEMP/out/device.log" 2>&1
+          rc=$?
+          tail -60 "$RUNNER_TEMP/out/device.log"
+          [ $rc = 0 ] || [ $rc = 100 ]
+      - uses: actions/upload-artifact@v5
+        if: ${{ !cancelled() }}
+        with:
+          name: ${{ matrix.os }}-${{ matrix.side }}
+          path: ${{ runner.temp }}/out
+          retention-days: 14
+
+  compare:
+    needs: tests
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v6
+        with:
+          path: out
+      - run: python3 -I .github/check-compare.py out | tee -a "$GITHUB_STEP_SUMMARY"; exit "${PIPESTATUS[0]}"
