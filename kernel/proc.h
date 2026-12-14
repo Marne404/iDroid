@@ -32,6 +32,8 @@ bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, in
 
 // The guest process is ending (exit or a fatal signal): release its kernel objects.
 void on_exit(int status);
+// Does not return on a thread of a process that another of its threads is ending.
+void stay_if_ending();
 
 trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a);
 trap::Sys execve(trap::Ctx& c, const uint64_t* a);

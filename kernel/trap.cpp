@@ -51,7 +51,7 @@ const char* mach_name(int n) {
   return "?";
 }
 
-void dispatch(ucontext_t* uc) {
+static void call(ucontext_t* uc) {
   // Probes go in once the program is past its start (dyld maps over the cache's pages).
   probe_tick();
   Ctx c{uc, current_thread()};
@@ -170,6 +170,14 @@ void dispatch(ucontext_t* uc) {
     x[1] = r.v1;
     uc->uc_mcontext.pstate &= ~kCarry;
   }
+}
+
+// Every system call of the guest. A thread of a process that ends, by another one's doing, neither
+// begins one nor gets back from it.
+void dispatch(ucontext_t* uc) {
+  proc::stay_if_ending();
+  call(uc);
+  proc::stay_if_ending();
 }
 
 void guest_crashed(int sig) {

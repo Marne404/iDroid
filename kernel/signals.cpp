@@ -1046,6 +1046,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     signal(sig, SIG_DFL);
     return;
   }
+  proc::stay_if_ending();  // (nor does a fault of such a thread count)
   switch (sig) {
     case SIGSYS: {
       ThreadHost* th = current_thread();
