@@ -25,6 +25,7 @@
 #include <cstring>
 
 #include "darwin.h"
+#include "download.h"
 #include "loader.h"
 #include "log.h"
 #include "memobj.h"
@@ -32,6 +33,7 @@
 #include "trap.h"
 #include "proc.h"
 #include "shm.h"
+#include "threads.h"
 #include "gen/trap_names.inc"
 
 namespace idroid { extern char g_exe_path[1024]; }
@@ -249,6 +251,12 @@ int clone_tree(const char* src, const char* dst, bool own, int depth = 0) {
   } else if (S_ISREG(st.st_mode)) {
     int in = open(src, O_RDONLY | O_CLOEXEC);
     if (in < 0) return d::err(errno);
+    if (!depth && download::importing(g_exe_path, src)) {
+      if (int error = download::snapshot(in, st)) {
+        close(in);
+        return d::err(error);
+      }
+    }
     int out = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, (st.st_mode & 07777) | 0600);
     if (out < 0) { int e = d::err(errno); close(in); return e; }
     int e = 0;
@@ -321,10 +329,16 @@ uint32_t vnode_type(mode_t m) {
 // Lock-free-across-fork (fsid, inode) -> guest path cache populated by getattrlist so
 // fsgetpath / fsgetpath_ext can resolve in-process NSURL bookmarks back to real paths.
 constexpr size_t kInoCacheSize = 512;
-struct InoCacheSlot {
-  std::atomic<uint32_t> seq{0};  // even = stable, odd = writing
+struct InoPath {
   uint64_t key = 0;
   char path[256]{};
+};
+// A listing can fill every slot. Keep its hints apart from paths learned
+// for individual objects, but publish both under the same sequence so a
+// renamed object cannot leave an obsolete hint behind.
+struct InoCacheSlot {
+  std::atomic<uint32_t> seq{0};  // even = stable, odd = writing
+  InoPath object, listed;
 };
 InoCacheSlot g_ino_cache[kInoCacheSize];
 
@@ -332,17 +346,21 @@ uint64_t ino_key(int32_t fsid, uint64_t ino) {
   return (static_cast<uint64_t>(static_cast<uint32_t>(fsid)) << 48) ^ ino;
 }
 
-void record_inode_path(int32_t fsid, uint64_t ino, const char* guest_path) {
+void record_inode_path(int32_t fsid, uint64_t ino, const char* guest_path, bool listed = false) {
   if (!guest_path || guest_path[0] != '/' || ino <= 2) return;
   size_t len = strlen(guest_path);
-  if (len >= sizeof(InoCacheSlot::path)) return;
+  if (len >= sizeof(InoPath::path)) return;
   uint64_t k = ino_key(fsid, ino);
   InoCacheSlot& s = g_ino_cache[k % kInoCacheSize];
   uint32_t v = s.seq.load(std::memory_order_relaxed);
   if (v & 1) return;  // another thread is writing this slot
   if (!s.seq.compare_exchange_strong(v, v + 1, std::memory_order_acquire)) return;
-  s.key = k;
-  memcpy(s.path, guest_path, len + 1);
+  auto remember = [&](InoPath& entry) {
+    entry.key = k;
+    memcpy(entry.path, guest_path, len + 1);
+  };
+  if (!listed || s.object.key == k) remember(s.object);
+  if (listed || s.listed.key == k) remember(s.listed);
   s.seq.store(v + 2, std::memory_order_release);
 }
 
@@ -796,7 +814,7 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
 // one of them by number afterwards (Foundation replaces a file in place that way, and the
 // Files app's zip of a folder is written that way).
 void note_inode_path(int32_t fsid, uint64_t ino, const char* guest_path) {
-  record_inode_path(fsid, ino, guest_path);
+  record_inode_path(fsid, ino, guest_path, true);
 }
 
 // A last resort for fsgetpath: walk the volume's tree for the inode. The file it is asked
@@ -828,8 +846,10 @@ bool find_inode_at(const char* host_dir, const char* guest_dir, int32_t fsid, ui
       continue;
     struct stat st;
     if (lstat(h, &st) != 0) continue;
-    record_inode_path(fsid, st.st_ino, g);
     if (static_cast<uint64_t>(st.st_ino) == ino) {
+      // A single miss can visit 4096 entries and evict the entire 512-slot
+      // cache, including the rest of a bookmark's path. Keep only the hit.
+      record_inode_path(fsid, st.st_ino, g);
       snprintf(out, cap, "%s", g);
       found = true;
       break;
@@ -882,9 +902,11 @@ bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
   uint64_t k = ino_key(fsid, ino);
   const InoCacheSlot& s = g_ino_cache[k % kInoCacheSize];
   uint32_t v1 = s.seq.load(std::memory_order_acquire);
-  if ((v1 & 1) || s.key != k) return false;
-  char tmp[sizeof(InoCacheSlot::path)];
-  memcpy(tmp, s.path, sizeof tmp);
+  if (v1 & 1) return false;
+  const InoPath& entry = s.object.key == k ? s.object : s.listed;
+  if (entry.key != k) return false;
+  char tmp[sizeof(InoPath::path)];
+  memcpy(tmp, entry.path, sizeof tmp);
   std::atomic_thread_fence(std::memory_order_acquire);
   if (s.seq.load(std::memory_order_relaxed) != v1) return false;
   size_t len = strnlen(tmp, sizeof tmp - 1);
@@ -992,12 +1014,16 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_rename: case B_renameat: case B_renameatx_np: {
       bool isat = n != B_rename;
       int64_t fd1 = isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, fd2 = isat ? static_cast<int64_t>(a[2]) : d::AT_FDCWD_;
-      if ((e = at(fd1, a[isat ? 1 : 0], false, hp)) || (e = at(fd2, a[isat ? 3 : 1], false, hp2))) { *out = Sys::fail(e); return true; }
-      if (d::is_macos_sealed_host_path(hp) || d::is_macos_sealed_host_path(hp2)) { *out = Sys::fail(d::EROFS_); return true; }
       uint32_t fl = n == B_renameatx_np ? static_cast<uint32_t>(a[4]) : 0;
+      // RENAME_NOFOLLOW_ANY 0x10, as FSOPT_NOFOLLOW_ANY answers above: the resolver stops at
+      // the first link in the middle of either path.
+      const bool no_links = (fl & 0x10) != 0;
+      if ((e = at(fd1, a[isat ? 1 : 0], false, hp, nullptr, no_links)) ||
+          (e = at(fd2, a[isat ? 3 : 1], false, hp2, nullptr, no_links))) { *out = Sys::fail(e); return true; }
+      if (d::is_macos_sealed_host_path(hp) || d::is_macos_sealed_host_path(hp2)) { *out = Sys::fail(d::EROFS_); return true; }
       // RENAME_SWAP 0x2 / RENAME_EXCL 0x4 -> Linux RENAME_EXCHANGE / RENAME_NOREPLACE
       unsigned lf = (fl & 0x2 ? 2u : 0u) | (fl & 0x4 ? 1u : 0u);
-      if (fl & ~0x6u) ILOG(kMissing, "renameatx_np flags %#x", fl);
+      if (fl & ~(0x6u | 0x10u)) ILOG(kMissing, "renameatx_np flags %#x", fl);
       *out = host(lf ? syscall(SYS_renameat2, AT_FDCWD, hp, AT_FDCWD, hp2, lf) : rename(hp, hp2));
       return true;
     }
@@ -1081,10 +1107,11 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_utimes: case B_futimes: {
       struct timeval tv[2], *tp = nullptr;
       if (a[1]) {
-        int64_t v[4];
-        memcpy(v, gp<uint8_t>(a[1]), 32);
-        tv[0] = {v[0], static_cast<suseconds_t>(v[1])};
-        tv[1] = {v[2], static_cast<suseconds_t>(v[3])};
+        // Darwin struct timeval has 64-bit tv_sec and 32-bit tv_usec followed by 4 bytes of padding.
+        struct { int64_t sec; int32_t usec; int32_t pad; } dtv[2];
+        memcpy(dtv, gp<uint8_t>(a[1]), sizeof dtv);
+        tv[0] = {dtv[0].sec, dtv[0].usec};
+        tv[1] = {dtv[1].sec, dtv[1].usec};
         tp = tv;
       }
       if (n == B_futimes) {
@@ -1553,7 +1580,12 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = Sys::ok();
       return true;
     case B_getpriority: *out = Sys::ok(0); return true;
-    case B_setpriority: *out = Sys::ok(); return true;
+    case B_setpriority:
+      // (PRIO_DARWIN_THREAD, 0, PRIO_DARWIN_BG or 0): the calling thread's background state,
+      // as the host's niceness (threads.h). Anything else is accepted and does nothing.
+      if (a[0] == 3 && a[1] == 0) threads::qos_nice_background(a[2] & 0x1000);
+      *out = Sys::ok();
+      return true;
     case B_mount: case B_unmount: case B_fmount: case B_funmount:
       if (n == B_mount || n == B_unmount)
         ILOG(kMissing, "%s %s: pretended", bsd_name(n), n == B_mount ? gstr(a[1]) : gstr(a[0]));

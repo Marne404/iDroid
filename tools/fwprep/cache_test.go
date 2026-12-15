@@ -611,6 +611,30 @@ func TestMacCodePatchesAppliedAndNotRestored(t *testing.T) {
 	}
 }
 
+func TestChronoIconPatchesOnlyOnPhone(t *testing.T) {
+	old := activePatches
+	defer func() { activePatches = old }()
+	dir := t.TempDir()
+	for _, uuid := range []string{phoneCacheUUID, padCacheUUID} {
+		header := make([]byte, 0x68)
+		id, err := hex.DecodeString(uuid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		copy(header[0x58:], id)
+		if err := os.WriteFile(filepath.Join(dir, "dyld_shared_cache_arm64e"), header, 0644); err != nil {
+			t.Fatal(err)
+		}
+		selectCodePatches(dir)
+		for _, addr := range []uint64{0x18BFF7CAC, 0x18C07A738} {
+			found := slices.ContainsFunc(activePatches, func(p codePatch) bool { return p.addr == addr })
+			if found != (uuid == phoneCacheUUID) {
+				t.Errorf("cache %s selected patch %#x: %t", uuid, addr, found)
+			}
+		}
+	}
+}
+
 func TestCPUOverlay(t *testing.T) {
 	dir := t.TempDir()
 	main := filepath.Join(dir, "dyld_shared_cache_arm64e")
@@ -640,7 +664,7 @@ func TestCPUOverlay(t *testing.T) {
 	defer func() { codePatches, activePatches = old, active }()
 	codePatches = []codePatch{
 		{cpuSubcache: ".36", addr: 0x10040, sum: hex.EncodeToString(sum[:]), words: []uint32{0x11110000}},
-		{cpuSubcache: ".17", addr: 0x30040, sum: hex.EncodeToString(sum[:]), words: []uint32{0x22220000}},
+		{cpuSubcache: ".17", padCPU: true, addr: 0x30040, sum: hex.EncodeToString(sum[:]), words: []uint32{0x22220000}},
 	}
 	activePatches = codePatches
 	unchanged := slices.Clone(b)
@@ -667,6 +691,15 @@ func TestCPUOverlay(t *testing.T) {
 		if err != nil || string(got) != "uuid "+phoneCacheUUID+"\n10040 11110000\n30040 22220000\nend\n" {
 			t.Fatalf("bad CPU file %q, %v", got, err)
 		}
+	}
+	id, _ = hex.DecodeString(padCacheUUID)
+	copy(header[0x58:], id)
+	write(main, header)
+	if err := saveCPUOverlay(dir); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "uuid "+padCacheUUID+"\n30040 22220000\nend\n" {
+		t.Fatalf("pad must only get shared targets: %q, %v", got, err)
 	}
 	write(main+".17", b)
 	if saveCPUOverlay(dir) == nil {

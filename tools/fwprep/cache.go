@@ -46,6 +46,7 @@ const (
 )
 
 type codePatch struct {
+	padCPU      bool   // CPU overlay target verified on the pad as well as the phone
 	cpuSubcache string // when set, validate here and apply privately on the CPU only
 	phone       bool   // the iPhone's cache alone (phoneCacheUUID): not looked up in an iPad's
 	addr        uint64
@@ -126,6 +127,13 @@ var codePatches = []codePatch{
 	// str x9, [x20, #8856]; nop.
 	{addr: 0x1843DA054, sum: "8714623e3f17da9f3d6fa1091a8f07e2f3e8afef6ea551aee478ea6ac0fe2ecb",
 		words: []uint32{0xF9415909, 0xB27D0129, 0xF9114E89, 0xD503201F}},
+	// WebCore PlatformCALayer::contentsFormatForLayer: request standard
+	// contents (mov w0, #1) for the software window server. With a P3 display
+	// the web process otherwise paints b3a8 and w30r tiles that the software
+	// compositor leaves blank even though links on the page work. Keep the
+	// display gamut for UIKit assets and the GPU compositor's formats.
+	{addr: 0x1A0687AC4, cpuSubcache: ".09", padCPU: true, sum: "3d086ff82ea1aca123d2ffba7a39a3b1fc80e502cc87552cc678999a2c44e7ec",
+		words: []uint32{0x52800020}},
 	// PosterBoard _imageForView: builds CARenderer options with a Metal command
 	// queue. Without a device that queue is nil and NSDictionary raises (#1343).
 	{addr: posterPC, cpuSubcache: ".36", sum: "b0231dcf2ed0a506533eed70b809c2644cbfa6f3719e1a3270c6dd7bf5f69915",
@@ -146,6 +154,13 @@ var codePatches = []codePatch{
 	// adrp/add x8, UTTypePNG (0x1E0BDCCE0), before the existing load.
 	{addr: 0x1C60B3DC0, cpuSubcache: ".17", sum: "4eef8fc7e52ca4aff89ea1862559cc88a4908aee046a2c448b11deb7391ecec6",
 		words: []uint32{0xB00D5948, 0x91338108}},
+	// ChronoServices IconStore: HEVC encoding fails with -12782, leaving
+	// chronod with empty temporary files to discard on every boot. Take
+	// the PNG case for both the cache URL and the ImageIO destination.
+	{addr: 0x18BFF7CAC, phone: true, sum: "149d00acb1a8ab810e3dc36ee798d2d806179a6107fb48c3524cada2f352decd",
+		words: []uint32{branch(0x18BFF7CAC, 0x18BFF7D00)}},
+	{addr: 0x18C07A738, phone: true, sum: "081d2d7226185a2c2cae462a82d5197c19ab6977f7db695a0c81d46897c05a09",
+		words: []uint32{branch(0x18C07A738, 0x18C07A774)}},
 }
 
 const posterPC = 0x222D56470
@@ -763,10 +778,10 @@ func saveRestoreFiles(dir string) error {
 	return saveAppsRestore(dir)
 }
 
-// The phone and pad have different UIKit addresses. Only the verified phone
-// cache gets these words. As with the watch restore list, ikernel applies
-// them to private mappings, here only when there is no GPU.
+// The phone and pad have different UIKit addresses. Only include explicitly
+// verified targets on the pad. The overlay modifies private mappings only.
 const phoneCacheUUID = "2031cc2ca338374fac86d04d7e4b2b5c"
+const padCacheUUID = "a9b5c49dec3a39079f126fb734da05a1"
 const cpuFile = "idroid-cpu"
 
 // Also runs on an existing install from fwprep job. Only read the
@@ -783,15 +798,16 @@ func saveCPUOverlay(dir string) error {
 	var uuid [16]byte
 	_, err = f.ReadAt(uuid[:], 0x58)
 	f.Close()
-	if err != nil || hex.EncodeToString(uuid[:]) != phoneCacheUUID {
+	id := hex.EncodeToString(uuid[:])
+	if err != nil || (id != phoneCacheUUID && id != padCacheUUID) {
 		return nil
 	}
 
 	path := filepath.Join(dir, cpuFile)
 	var out strings.Builder
-	fmt.Fprintf(&out, "uuid %s\n", phoneCacheUUID)
+	fmt.Fprintf(&out, "uuid %s\n", id)
 	for _, p := range codePatches {
-		if p.cpuSubcache == "" {
+		if p.cpuSubcache == "" || (id == padCacheUUID && !p.padCPU) {
 			continue
 		}
 		if err := checkCPUCode(filepath.Join(dir, main+p.cpuSubcache), p); err != nil {
@@ -1124,7 +1140,7 @@ func patchCache(dir string) error {
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
 	watchCachePatchVersion = "2\n"       // 1: the empty face gallery; 2: appsRestoreFile
-	phoneCachePatchVersion = "phone-3\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: snapshots' gamut
+	phoneCachePatchVersion = "phone-4\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut
 )
 
 func refreshCachePatches(root string) error {
