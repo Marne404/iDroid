@@ -1386,52 +1386,102 @@ int main() {
               exc[0] == 0 && exc[1] == 0 && exc[2] == 0 && exc[3] == 0,
           "ARM_EXCEPTION_STATE64 answers 4 zero words");
 
-    // Repeated unsupported or short-buffer thread_get_state calls log once per (flavor, count).
-    uint32_t dbg[132] = {};
+    // ARM_DEBUG_STATE64 (15, 130 words): no thread has debug state, so every word is zero.
+    // A larger buffer comes back as 130 words, a smaller one is refused; neither success logs.
+    uint32_t dbg[132];
     const int before = g_get_state_logs;
+    memset(dbg, 0xa5, sizeof dbg);
     uint32_t cnt = 130;
-    const int r1 = thread_get_state_port(kSelfPort, 15, dbg, &cnt);
+    const int d1 = thread_get_state_port(kSelfPort, 15, dbg, &cnt);
+    bool dbg_zero = true;
+    for (uint32_t i = 0; i < 130; ++i) dbg_zero = dbg_zero && dbg[i] == 0;
+    check(d1 == 0 && cnt == 130 && dbg_zero && dbg[130] == 0xa5a5a5a5u,
+          "ARM_DEBUG_STATE64 answers 130 zero words");
+    memset(dbg, 0xa5, sizeof dbg);
+    cnt = 132;
+    const int d2 = thread_get_state_port(kSelfPort, 15, dbg, &cnt);
+    dbg_zero = true;
+    for (uint32_t i = 0; i < 130; ++i) dbg_zero = dbg_zero && dbg[i] == 0;
+    check(d2 == 0 && cnt == 130 && dbg_zero && dbg[130] == 0xa5a5a5a5u,
+          "ARM_DEBUG_STATE64 with a larger buffer answers 130 zero words");
+    check(g_get_state_logs == before, "answered thread_get_state (15, 130) logs nothing");
+    cnt = 129;
+    const int d3 = thread_get_state_port(kSelfPort, 15, dbg, &cnt);
+    cnt = 129;
+    const int d4 = thread_get_state_port(kSelfPort, 15, dbg, &cnt);
+    check(d3 == 4 && d4 == 4 && g_get_state_logs == before + 1 &&
+              strcmp(g_last_get_state_log, "ikernel: thread_get_state: flavor 15 count 129") == 0,
+          "short-buffer thread_get_state (15, 129) returns KERN_INVALID_ARGUMENT and logs once");
     cnt = 130;
-    const int r2 = thread_get_state_port(kSelfPort, 15, dbg, &cnt);
-    check(r1 == 4 && r2 == 4 && g_get_state_logs == before + 1 &&
-              strcmp(g_last_get_state_log, "ikernel: thread_get_state: flavor 15 count 130") == 0,
-          "repeated thread_get_state (15, 130) logs once");
-    cnt = 131;
-    const int r3 = thread_get_state_port(kSelfPort, 15, dbg, &cnt);
-    cnt = 131;
-    const int r4 = thread_get_state_port(kSelfPort, 15, dbg, &cnt);
-    check(r3 == 4 && r4 == 4 && g_get_state_logs == before + 2 &&
-              strcmp(g_last_get_state_log, "ikernel: thread_get_state: flavor 15 count 131") == 0,
-          "adjacent thread_get_state (15, 131) logs separately and once");
+    cnt = 130;
+    check(thread_get_state_port(0x5eed, 15, dbg, &cnt) == 4,
+          "ARM_DEBUG_STATE64 on a port that names no thread returns KERN_INVALID_ARGUMENT");
+    {
+      // Through MIG (3603): the reply carries old_stateCnt and the 130 words.
+      uint32_t body[4] = {0, 1, 15, 130};
+      mig::Request rq{};
+      rq.id = 3603;
+      rq.size = 24 + sizeof body;
+      rq.remote = kSelfPort;
+      rq.local = 0x2003;
+      rq.body = reinterpret_cast<uint8_t*>(body);
+      trap::Ctx ctx{};
+      uint32_t reply[256], size = 0;
+      memset(reply, 0xa5, sizeof reply);
+      uint64_t notifier = 0;
+      bool ok = mig::parse(rq);
+      if (ok) mig::serve(ctx, mig::Kobj::kThread, rq, reinterpret_cast<uint8_t*>(reply), sizeof reply, &size, &notifier);
+      ok = ok && size == 40 + 4 * 130 && reply[5] == 3603 + 100 && reply[8] == 0 && reply[9] == 130;
+      for (uint32_t i = 0; ok && i < 130; ++i) ok = reply[10 + i] == 0;
+      check(ok, "thread_get_state ARM_DEBUG_STATE64 MIG reply carries 130 zero words");
+    }
+
+    // Repeated unsupported or short-buffer thread_get_state calls log once per (flavor, count).
+    // ARM_DEBUG_STATE32 (14, 66 words) stays refused: XNU has none for a 64-bit thread.
+    const int logged = g_get_state_logs;
+    cnt = 66;
+    const int r1 = thread_get_state_port(kSelfPort, 14, dbg, &cnt);
+    cnt = 66;
+    const int r2 = thread_get_state_port(kSelfPort, 14, dbg, &cnt);
+    check(r1 == 4 && r2 == 4 && g_get_state_logs == logged + 1 &&
+              strcmp(g_last_get_state_log, "ikernel: thread_get_state: flavor 14 count 66") == 0,
+          "repeated thread_get_state (14, 66) logs once");
+    cnt = 67;
+    const int r3 = thread_get_state_port(kSelfPort, 14, dbg, &cnt);
+    cnt = 67;
+    const int r4 = thread_get_state_port(kSelfPort, 14, dbg, &cnt);
+    check(r3 == 4 && r4 == 4 && g_get_state_logs == logged + 2 &&
+              strcmp(g_last_get_state_log, "ikernel: thread_get_state: flavor 14 count 67") == 0,
+          "adjacent thread_get_state (14, 67) logs separately and once");
     cnt = 0;
     const int r5 = thread_get_state_port(kSelfPort, 0, dbg, &cnt);
     cnt = 0;
     const int r6 = thread_get_state_port(kSelfPort, 0, dbg, &cnt);
-    check(r5 == 4 && r6 == 4 && g_get_state_logs == before + 3 &&
+    check(r5 == 4 && r6 == 4 && g_get_state_logs == logged + 3 &&
               strcmp(g_last_get_state_log, "ikernel: thread_get_state: flavor 0 count 0") == 0,
           "thread_get_state (0, 0) logs once without colliding with empty slots");
     cnt = 1;
     const int r7 = thread_get_state_port(kSelfPort, 6, dbg, &cnt);
     cnt = 1;
     const int r8 = thread_get_state_port(kSelfPort, 6, dbg, &cnt);
-    check(r7 == 4 && r8 == 4 && g_get_state_logs == before + 4 &&
+    check(r7 == 4 && r8 == 4 && g_get_state_logs == logged + 4 &&
               strcmp(g_last_get_state_log, "ikernel: thread_get_state: flavor 6 count 1") == 0,
           "short-buffer thread_get_state (6, 1) logs once");
 
     // Forked children reset deduplication state and log their own first occurrence.
     guest_signals_on_fork(nullptr);
-    cnt = 130;
-    const int f1 = thread_get_state_port(kSelfPort, 15, dbg, &cnt);
-    cnt = 130;
-    const int f2 = thread_get_state_port(kSelfPort, 15, dbg, &cnt);
-    check(f1 == 4 && f2 == 4 && g_get_state_logs == before + 5 &&
-              strcmp(g_last_get_state_log, "ikernel: thread_get_state: flavor 15 count 130") == 0,
-          "fork reset allows thread_get_state (15, 130) to log once again");
+    cnt = 66;
+    const int f1 = thread_get_state_port(kSelfPort, 14, dbg, &cnt);
+    cnt = 66;
+    const int f2 = thread_get_state_port(kSelfPort, 14, dbg, &cnt);
+    check(f1 == 4 && f2 == 4 && g_get_state_logs == logged + 5 &&
+              strcmp(g_last_get_state_log, "ikernel: thread_get_state: flavor 14 count 66") == 0,
+          "fork reset allows thread_get_state (14, 66) to log once again");
     cnt = 0;
     const int f3 = thread_get_state_port(kSelfPort, 0, dbg, &cnt);
     cnt = 0;
     const int f4 = thread_get_state_port(kSelfPort, 0, dbg, &cnt);
-    check(f3 == 4 && f4 == 4 && g_get_state_logs == before + 6 &&
+    check(f3 == 4 && f4 == 4 && g_get_state_logs == logged + 6 &&
               strcmp(g_last_get_state_log, "ikernel: thread_get_state: flavor 0 count 0") == 0,
           "fork reset allows thread_get_state (0, 0) to log once again");
   }
