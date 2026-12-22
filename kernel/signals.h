@@ -96,9 +96,9 @@ struct ThreadHost {
   uint32_t sent_sigs;
   uint32_t wait_sigmask;
   int32_t wait_masked;
-  // For each signal (by its Darwin number) how many ignoring actions had been set for it
-  // when what is in pending_sigs of it was posted (threadkill.h, note_posted).
-  uint32_t posted_at[32];
+  // Which of sent_sigs were sent caught and open: of those a handler is told this process
+  // as the sender, as XNU notes one for a signal that is caught and open when it is sent.
+  uint32_t sent_open_sigs;
 };
 static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);
 static_assert(__builtin_offsetof(ThreadHost, host_tpidr) == 48);
@@ -158,6 +158,9 @@ inline constexpr int kSuspendSignal = 63;  // a real-time signal no guest signal
 // blocked in inside a system call ends (the waits that would take a message or an event look
 // at thread_ending() before they do).
 inline constexpr int kTerminateSignal = 62;
+// __pthread_kill's wake-up (guest_thread_kill): has a thread look at what is pending for it,
+// interrupting the wait it is blocked in. It carries no signal itself.
+inline constexpr int kPostSignal = 61;
 int thread_suspend_port(uint32_t port);
 int thread_resume_port(uint32_t port);
 // Mach thread_terminate on a thread of this process. As XNU, the thread's blocked wait is

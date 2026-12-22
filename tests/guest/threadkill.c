@@ -302,6 +302,70 @@ static void sent_then_ignored(void) {
   _exit(0);
 }
 
+// The same of a signal from kill(), which the host hands to the worker (the sender blocks
+// it): what the worker has been handed when the action changes is nothing the default
+// could end the process on.
+static void killed_then_ignored(void) {
+  struct Worker w;
+  pthread_t t;
+  start(&t, reading_on, &w);
+  block(SIGUSR2, SIG_BLOCK);
+  for (int i = 0; i < 3000; ++i) {
+    catch(SIGUSR2);
+    if (kill(getpid(), SIGUSR2)) _exit(9);
+    for (volatile int spin = 0; spin < (i & 63) * 8; ++spin) {}
+    signal(SIGUSR2, SIG_IGN);
+    signal(SIGUSR2, SIG_DFL);
+  }
+  if (write(w.pipe[1], "x", 1) != 1) _exit(8);
+  pthread_join(t, NULL);
+  _exit(0);
+}
+
+// In its own code all the while, in no call.
+static void* spinning(void* arg) {
+  struct Worker* w = arg;
+  atomic_store(&w->ready, 1);
+  while (!atomic_load(&w->go)) {}
+  return NULL;
+}
+
+static atomic_int one_shots;
+static void on_one_shot(int sig) {
+  (void)sig;
+  atomic_fetch_add(&one_shots, 1);
+}
+
+// A signal sent to a worker, the action then set to ignore, and a handler for one run put
+// in its place: the signal that was ignored is gone, wherever it was on its way to the
+// worker. It does not run the new handler, so that the one signal sent after that finds
+// it, and not the default, which would end the process.
+static void old_signal_spares_new_action(void* (*run)(void*)) {
+  struct Worker w;
+  pthread_t t;
+  struct sigaction once, now;
+  memset(&once, 0, sizeof once);
+  once.sa_handler = on_one_shot;
+  once.sa_flags = SA_RESETHAND;
+  start(&t, run, &w);
+  for (int i = 0; i < 2000; ++i) {
+    catch(SIGUSR2);
+    if (pthread_kill(t, SIGUSR2)) _exit(9);
+    for (volatile int spin = 0; spin < (i & 63) * 8; ++spin) {}
+    signal(SIGUSR2, SIG_IGN);
+    const int before = atomic_load(&one_shots);
+    sigaction(SIGUSR2, &once, NULL);
+    if (pthread_kill(t, SIGUSR2)) _exit(9);
+    for (int n = 0; n < 20000 && atomic_load(&one_shots) == before; ++n) usleep(100);
+    if (atomic_load(&one_shots) != before + 1) _exit(10);
+    if (sigaction(SIGUSR2, NULL, &now) || now.sa_handler != SIG_DFL) _exit(11);
+  }
+  atomic_store(&w.go, 1);
+  pthread_join(t, NULL);
+  _exit(0);
+}
+static void old_signal_spares_spinner(void) { old_signal_spares_new_action(spinning); }
+
 // getppid by the instruction itself, not through libsystem: a call ikernel takes by the
 // trap whose host handler is its own.
 static long trapped_getppid(void) {
@@ -530,6 +594,10 @@ int main(void) {
   if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) fail("pselect: a default SIGCONT that waited does not end it", status);
   status = child_status(sent_then_ignored);
   if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) fail("a signal sent to a reader, then ignored, is gone", status);
+  status = child_status(killed_then_ignored);
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) fail("a signal from kill() handed to a reader, then ignored, is gone", status);
+  status = child_status(old_signal_spares_spinner);
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) fail("an ignored signal does not run the handler set after it", status);
   status = child_status(one_shot_takes_sigsys);
   if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) fail("a one-shot handler takes a SIGSYS that waited", status);
   status = child_status(caught_abort_to_default);

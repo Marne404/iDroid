@@ -69,8 +69,8 @@ thread_local ThreadHost* g_tls_th = nullptr;
 
 // Darwin POSIX signals that ikernel safely maps to Linux signals for guest delivery/masking.
 // Fault signals (SIGILL/SIGTRAP/SIGFPE/SIGBUS/SIGSEGV/SIGSYS), uncatchable signals
-// (SIGKILL/SIGSTOP), and ikernel internal signals (kDumpSignal/kSuspendSignal/kTerminateSignal)
-// are excluded.
+// (SIGKILL/SIGSTOP), and ikernel internal signals (kDumpSignal/kSuspendSignal/kTerminateSignal/
+// kPostSignal) are excluded.
 static constexpr int kDeliverableDarwinSigs[] = {
     1 /*SIGHUP*/,  2 /*SIGINT*/,   3 /*SIGQUIT*/,  6 /*SIGABRT*/,  13 /*SIGPIPE*/,
     14 /*SIGALRM*/, 15 /*SIGTERM*/, 16 /*SIGURG*/,  18 /*SIGTSTP*/, 19 /*SIGCONT*/,
@@ -95,7 +95,7 @@ static sighandler_t host_default_action(int dsig) { return dsig == 23 /*SIGIO*/ 
 static int deliverable_linux_to_darwin(int lsig) {
   if (lsig == SIGSYS || lsig == SIGSEGV || lsig == SIGBUS || lsig == SIGILL ||
       lsig == SIGTRAP || lsig == SIGFPE || lsig == kDumpSignal || lsig == kSuspendSignal ||
-      lsig == kTerminateSignal)
+      lsig == kTerminateSignal || lsig == kPostSignal)
     return 0;
   int dsig = proc::linux_signal_to_darwin(lsig);
   return is_deliverable_darwin_sig(dsig) ? dsig : 0;
@@ -114,6 +114,7 @@ int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(v
   sigaddset(&set, kDumpSignal);
   sigaddset(&set, kSuspendSignal);
   sigaddset(&set, kTerminateSignal);
+  sigaddset(&set, kPostSignal);
   for (int dsig : kDeliverableDarwinSigs) {
     int lsig = proc::darwin_signal_to_linux(dsig);
     if (lsig > 0) sigaddset(&set, lsig);
@@ -134,6 +135,7 @@ static void dump_signal_mask(int how) {
   sigaddset(&set, kDumpSignal);
   sigaddset(&set, kSuspendSignal);
   sigaddset(&set, kTerminateSignal);
+  sigaddset(&set, kPostSignal);
   pthread_sigmask(how, &set, nullptr);
 }
 extern char g_exe_path[1024];
@@ -386,7 +388,8 @@ struct SigActHold {
 // Orders a thread's change of its mask against __pthread_kill's look at that mask
 // (guest_thread_kill): the sender either sees the mask open and acts, or leaves the signal
 // pending before the mask opens, and the thread then finds it as it leaves the call that
-// opened it. Held only in a system call, never by ikernel's handler of a host signal.
+// opened it. Held only in a system call, and by ikernel's handler of a host signal only
+// where that interrupted the guest's own code, which holds no lock of ikernel's.
 std::atomic<int> g_sigpost_lock{0};
 struct SigPostHold {
   SigPostHold() { while (g_sigpost_lock.exchange(1, std::memory_order_acquire)) sched_yield(); }
@@ -396,29 +399,24 @@ struct SigPostHold {
 // The mask that says whether th blocks a signal now. Under SigPostHold.
 uint32_t blocked_now(ThreadHost* th) { return th->wait_masked ? th->wait_sigmask : th->guest_sigmask; }
 
-// By Darwin signal number: how often an action that ignores has been set for the signal
-// (guest_sigaction, under both locks), and the count at which what g_pending_guest_sigs
-// holds of it was posted; a thread's own is ThreadHost::posted_at. See threadkill.h.
-uint32_t g_discards[32];
-uint32_t g_posted_at[32];
-
-bool posted_live(const uint32_t* posted_at, int dsig) {
-  return threadkill::posted_since(__atomic_load_n(&posted_at[dsig], __ATOMIC_ACQUIRE),
-                                  __atomic_load_n(&g_discards[dsig], __ATOMIC_ACQUIRE));
+// The signals __pthread_kill has left with `th` (guest_thread_kill): what ikernel itself
+// says is pending, and not what the handler of a host signal noted. Set, taken and
+// discarded under SigPostHold. Whether it held `bit`, and in *told whether its handler is
+// told this process as the sender.
+bool take_sent(ThreadHost* th, uint32_t bit, bool* told) {
+  *told = (__atomic_fetch_and(&th->sent_open_sigs, ~bit, __ATOMIC_ACQ_REL) & bit) != 0;
+  return (__atomic_fetch_and(&th->sent_sigs, ~bit, __ATOMIC_ACQ_REL) & bit) != 0;
 }
 
-// What of `pend` is still pending: not a bit that outlived an ignoring action.
-uint32_t still_pending(uint32_t pend, const uint32_t* posted_at) {
-  if (__builtin_expect(pend == 0, 1)) return 0;
-  for (int dsig = 1; dsig <= 31; ++dsig)
-    if ((pend & (1u << (dsig - 1))) && !posted_live(posted_at, dsig)) pend &= ~(1u << (dsig - 1));
-  return pend;
-}
-uint32_t pending_of(ThreadHost* th) {
-  return th ? still_pending(__atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE), th->posted_at) : 0;
-}
-uint32_t pending_of_process() {
-  return still_pending(__atomic_load_n(&g_pending_guest_sigs, __ATOMIC_ACQUIRE), g_posted_at);
+// What a handler is shown of a signal __pthread_kill sent: none of the host's record,
+// which is another signal's. XNU notes a sender only for a signal that is caught and open
+// when it is sent (psignal_internal); a handler that takes one which waited is told none.
+void sent_siginfo(int dsig, bool told, siginfo_t* si, int32_t* sender_pid) {
+  *si = {};
+  si->si_signo = proc::darwin_signal_to_linux(dsig);
+  si->si_code = SI_USER;
+  if (told) si->si_pid = getpid();
+  *sender_pid = told ? translate_sender_pid(si) : 0;
 }
 
 fpsimd_context* find_fpsimd(mcontext_t& m) {
@@ -640,27 +638,24 @@ __attribute__((noinline)) void deliver_pending_guest_signal(ThreadHost* th, ucon
   for (int dsig = 1; dsig <= 31; ++dsig) {
     uint32_t bit = 1u << (dsig - 1);
     if (!(avail & bit)) continue;
-    bool claimed = false, own = false;
+    bool claimed = false, own = false, told = false;
     GuestSigAction act{};
     {
       // Taken and the action read in one piece against guest_sigaction, which forgets a
       // pending signal under this lock when it sets an action that ignores: the signal is
-      // either gone by then, or goes with the action that held when it was taken.
-      // A bit that outlived an ignoring action (posted_live) is taken, and is nothing.
+      // either gone by then, or goes with the action that held when it was taken. And
+      // against guest_thread_kill, which leaves a signal and what it notes of it in one
+      // piece under the first lock.
+      SigPostHold post;
       SigActHold h;
       if (th_pend & bit) {
         if (__atomic_fetch_and(&th->pending_sigs, ~bit, __ATOMIC_ACQ_REL) & bit) {
-          const bool sent = (__atomic_fetch_and(&th->sent_sigs, ~bit, __ATOMIC_ACQ_REL) & bit) != 0;
-          if (posted_live(th->posted_at, dsig)) {
-            claimed = true;
-            own = sent;
-          }
+          claimed = true;
+          own = take_sent(th, bit, &told);
         }
       }
       if (!claimed && (gl_pend & bit)) {
-        if ((__atomic_fetch_and(&g_pending_guest_sigs, ~bit, __ATOMIC_ACQ_REL) & bit) &&
-            posted_live(g_posted_at, dsig))
-          claimed = true;
+        if (__atomic_fetch_and(&g_pending_guest_sigs, ~bit, __ATOMIC_ACQ_REL) & bit) claimed = true;
       }
       if (!claimed) continue;
       act = g_guest_actions[dsig];
@@ -676,24 +671,18 @@ __attribute__((noinline)) void deliver_pending_guest_signal(ThreadHost* th, ucon
         if (lsig > 0 && is_deliverable_darwin_sig(dsig)) signal(lsig, host_default_action(dsig));
       }
     }
-    if (act.handler == 0 && threadkill::default_of(dsig) == threadkill::Default::kEnd) {
-      // Pending, now open, and nobody catches it (__pthread_kill left it for a thread
-      // that blocked it, or its handler is gone since it came): its default.
+    if (own && act.handler == 0 && threadkill::default_of(dsig) == threadkill::Default::kEnd) {
+      // __pthread_kill's, now open, and nobody catches it (it was sent to a thread that
+      // blocked it, or its handler is gone since): its default. Only for a signal ikernel
+      // itself left here. One that ikernel's handler of a host signal noted has no such
+      // record: an action that ignores may have been set and replaced between the host
+      // handing it over and the note, so without a handler it is dropped, as before.
       const int lsig = proc::darwin_signal_to_linux(dsig);
       if (lsig > 0) end_on_guest_signal(uc, dsig, lsig);
     }
     siginfo_t si_copy = g_pending_siginfo[dsig];
     int32_t sender_pid = g_pending_sender_pid[dsig];
-    if (own) {
-      // __pthread_kill's, which waited: no host signal carried it, and what is kept of the
-      // last one that did is another signal's. XNU notes a sender only for a signal that
-      // is caught and open when it is sent (psignal_internal); a handler that takes one
-      // which waited is told of none.
-      si_copy = {};
-      si_copy.si_signo = proc::darwin_signal_to_linux(dsig);
-      si_copy.si_code = SI_USER;
-      sender_pid = 0;
-    }
+    if (own) sent_siginfo(dsig, told, &si_copy, &sender_pid);
     if (act.handler > 1 && act.tramp) {
       th->has_sigsuspend_restore = 0;
       if (can_restart && (act.flags & kDarwinSaRestart)) {
@@ -1267,7 +1256,7 @@ ThreadHost* thread_prepare() {
   th->call_state = 0;
   th->pending_sigs = 0;
   th->sent_sigs = 0;
-  memset(th->posted_at, 0, sizeof th->posted_at);
+  th->sent_open_sigs = 0;
   th->wait_sigmask = 0;
   th->wait_masked = 0;
   th->sigsuspend_restore_mask = 0;
@@ -1864,9 +1853,65 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     }
     return;
   }
+  if (sig == kPostSignal) {
+    // guest_thread_kill's: the signal itself is in the thread's pending_sigs since before
+    // this was sent, or it has been taken or discarded since. This carries nothing and only
+    // has the thread look, so that one which comes late finds what is pending then, under
+    // the action set then, or nothing.
+    ThreadHost* th = current_thread();
+    if (!th) return;
+    if (!vm::in_guest(pc)) {
+      // In a call: the wait it was blocked in is interrupted (no SA_RESTART), and the
+      // thread finds the signal as it leaves the call. A wait on a word is told as below.
+      if (auto* word = __atomic_load_n(&th->location_wait, __ATOMIC_ACQUIRE)) {
+        const int saved = errno;
+        word->fetch_add(1, std::memory_order_release);
+        syscall(SYS_futex, word, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
+        errno = saved;
+      }
+      return;
+    }
+    // In the thread's own code, which holds no lock of ikernel's, so both are waited for:
+    // the lowest signal that is pending, open and caught is taken here and its handler
+    // run. One without a handler stays for the thread's next call, which gives it its
+    // default. (A second wake-up waits until this handler is left: no SA_NODEFER.)
+    GuestSigAction act{};
+    siginfo_t info{};
+    int32_t sender_pid = 0;
+    int taken = 0;
+    {
+      SigPostHold post;
+      SigActHold h;
+      const uint32_t open = __atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE) & ~th->guest_sigmask;
+      for (int dsig = 1; dsig <= 31 && !taken; ++dsig) {
+        const uint32_t bit = 1u << (dsig - 1);
+        if (!(open & bit)) continue;
+        act = g_guest_actions[dsig];
+        if (!(act.handler > 1 && act.tramp)) continue;
+        if (!(__atomic_fetch_and(&th->pending_sigs, ~bit, __ATOMIC_ACQ_REL) & bit)) continue;
+        taken = dsig;
+        bool told = false;
+        if (take_sent(th, bit, &told)) {
+          sent_siginfo(dsig, told, &info, &sender_pid);
+        } else {
+          info = g_pending_siginfo[dsig];
+          sender_pid = g_pending_sender_pid[dsig];
+        }
+        if (act.flags & kDarwinSaResethand) {
+          g_guest_actions[dsig] = {};
+          if (dsig == 20) {
+            g_sigchld_autoreap.store(false, std::memory_order_release);
+            g_sigchld_caught.store(false, std::memory_order_release);
+          }
+          const int lsig = proc::darwin_signal_to_linux(dsig);
+          if (lsig > 0 && is_deliverable_darwin_sig(dsig)) signal(lsig, host_default_action(dsig));
+        }
+      }
+    }
+    if (taken) deliver_guest_signal_frame(th, uc, taken, act, &info, sender_pid, th->guest_sigmask, true);
+    return;
+  }
   if (int dsig = deliverable_linux_to_darwin(sig)) {
-    // Before anything else: an ignoring action set from here on has not seen this signal.
-    const uint32_t seen = __atomic_load_n(&g_discards[dsig], __ATOMIC_ACQUIRE);
     // Capture guest sender PID before signalling autoreap, so deferred delivery still sees
     // the child's guest PID even if automatic reaping retires its Proc slot first.
     const int32_t sender_pid = translate_sender_pid(si);
@@ -1900,13 +1945,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     if (si) g_pending_siginfo[dsig] = *si;
     g_pending_sender_pid[dsig] = sender_pid;
     uint32_t bit = 1u << (dsig - 1);
-    // When it was posted: guest_thread_kill, the one sender of ikernel's own, has noted
-    // that as it sent (the host may have handed the signal over long before this point,
-    // and an ignoring action set since has discarded it). Of any other signal the moment
-    // the host handed it over is the first that is known.
-    const bool ours = si && si->si_code == SI_TKILL && si->si_pid == getpid();
     if (th) {
-      if (!ours) threadkill::note_posted(&th->posted_at[dsig], seen);
       __atomic_fetch_or(&th->pending_sigs, bit, __ATOMIC_RELEASE);
       if (auto* word = __atomic_load_n(&th->location_wait, __ATOMIC_ACQUIRE)) {
         // Invalidate FUTEX_WAIT's expected sequence even if the signal won
@@ -1917,7 +1956,6 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
         errno = saved;
       }
     } else {
-      threadkill::note_posted(&g_posted_at[dsig], seen);
       __atomic_fetch_or(&g_pending_guest_sigs, bit, __ATOMIC_RELEASE);
     }
     return;
@@ -2124,7 +2162,10 @@ void install_signal_handlers() {
   for (int s : {SIGSYS, SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE})
     if (sigaction(s, &sa, nullptr) != 0) fatal("sigaction %d", s);
   if (sigaction(kTerminateSignal, &sa, nullptr) != 0) fatal("sigaction %d", kTerminateSignal);
-  sa.sa_flags |= SA_RESTART;
+  // kPostSignal's handler is not entered again while it runs: see there.
+  sa.sa_flags &= ~SA_NODEFER;
+  if (sigaction(kPostSignal, &sa, nullptr) != 0) fatal("sigaction %d", kPostSignal);
+  sa.sa_flags |= SA_NODEFER | SA_RESTART;
   if (sigaction(kDumpSignal, &sa, nullptr) != 0) fatal("sigaction %d", kDumpSignal);
   if (sigaction(kSuspendSignal, &sa, nullptr) != 0) fatal("sigaction %d", kSuspendSignal);
   // The guest's actions begin at their defaults, and every process made from this one
@@ -2211,9 +2252,7 @@ int guest_sigaction(int dsig, uint64_t nsa_addr, uint64_t osa_addr) {
       if (threadkill::discards_pending(dsig, new_act.handler)) {
         // An action that ignores forgets what is pending of the signal, for the process
         // and for each of its threads: opening the mask later, under whatever action,
-        // brings nothing back. (What the host holds pending it forgets itself.) Counted,
-        // for the bit a host handler under way sets after this (threadkill.h).
-        __atomic_fetch_add(&g_discards[dsig], 1, __ATOMIC_ACQ_REL);
+        // brings nothing back. (What the host holds pending it forgets itself.)
         const uint32_t keep = ~(1u << (dsig - 1));
         __atomic_fetch_and(&g_pending_guest_sigs, keep, __ATOMIC_ACQ_REL);
         RetiredHold threads;
@@ -2222,6 +2261,7 @@ int guest_sigaction(int dsig, uint64_t nsa_addr, uint64_t osa_addr) {
           if (!th) continue;
           __atomic_fetch_and(&th->pending_sigs, keep, __ATOMIC_ACQ_REL);
           __atomic_fetch_and(&th->sent_sigs, keep, __ATOMIC_ACQ_REL);
+          __atomic_fetch_and(&th->sent_open_sigs, keep, __ATOMIC_ACQ_REL);
         }
       }
     }
@@ -2279,6 +2319,7 @@ static void forget_ignored_pending(ThreadHost* th, uint32_t blocked) {
     if (th) {
       __atomic_fetch_and(&th->pending_sigs, ~bit, __ATOMIC_ACQ_REL);
       __atomic_fetch_and(&th->sent_sigs, ~bit, __ATOMIC_ACQ_REL);
+      __atomic_fetch_and(&th->sent_open_sigs, ~bit, __ATOMIC_ACQ_REL);
     }
     __atomic_fetch_and(&g_pending_guest_sigs, ~bit, __ATOMIC_ACQ_REL);
   }
@@ -2288,15 +2329,18 @@ static int masked_wait(ThreadHost* th, uint32_t dmask, pollfd* fds, nfds_t count
   dmask &= ~kUncatchableDarwinMask;
   const uint32_t old_dmask = th ? th->guest_sigmask : read_host_sigmask_darwin();
   // Block all deliverable host signals before checking pending bits so a signal arriving
-  // right before the wait cannot be queued without waking the wait (lost wakeup).
+  // right before the wait cannot be queued without waking the wait (lost wakeup). And
+  // __pthread_kill's wake-up, for the same reason: it stays open in the wait's own mask.
   sigset_t all_deliv{}, saved_lmask{}, lmask{};
   sigemptyset(&all_deliv);
+  sigaddset(&all_deliv, kPostSignal);
   for (int dsig : kDeliverableDarwinSigs) {
     int lsig = proc::darwin_signal_to_linux(dsig);
     if (lsig > 0) sigaddset(&all_deliv, lsig);
   }
   pthread_sigmask(SIG_BLOCK, &all_deliv, &saved_lmask);
   lmask = saved_lmask;
+  sigdelset(&lmask, kPostSignal);
   apply_darwin_mask_to_sigset(dmask, &lmask);
   // For the wait's time dmask is what the thread blocks, for __pthread_kill too: a signal
   // dmask blocks stays pending through the wait, and one it opens is acted on.
@@ -2328,8 +2372,8 @@ static int masked_wait(ThreadHost* th, uint32_t dmask, pollfd* fds, nfds_t count
       proc::reap_auto_reaped_children();
     }
     forget_ignored_pending(th, dmask);
-    uint32_t th_pend = pending_of(th);
-    uint32_t gl_pend = pending_of_process();
+    uint32_t th_pend = th ? __atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE) : 0;
+    uint32_t gl_pend = __atomic_load_n(&g_pending_guest_sigs, __ATOMIC_ACQUIRE);
     int result = -1, error = EINTR;
     if (!((th_pend | gl_pend) & ~dmask)) {
       threads::BlockingGuard bg(timeout != 0);
@@ -2495,18 +2539,24 @@ int guest_thread_kill(ucontext_t* uc, uint32_t port, int dsig, bool* process) {
       if (k->lsig <= 0 && k->handler == 0 &&
           (k->act == threadkill::Act::kEnd || k->act == threadkill::Act::kPend))
         k->act = threadkill::Act::kLeft;
-      // Posted now, whichever way it reaches the thread: an ignoring action set after
-      // this (which waits for SigPostHold) discards it, also if ikernel's handler has
-      // not yet said that it is pending.
-      if (k->act == threadkill::Act::kSend || k->act == threadkill::Act::kPend)
-        threadkill::note_posted(&th->posted_at[k->dsig], __atomic_load_n(&g_discards[k->dsig], __ATOMIC_ACQUIRE));
-      if (k->act == threadkill::Act::kSend) {
-        if (syscall(SYS_tgkill, getpid(), th->host_tid, k->lsig) != 0) k->err = errno;
-      } else if (k->act == threadkill::Act::kPend) {
-        // The thread finds it there as it leaves the call that opens its mask
-        // (call_leave, deliver_pending_guest_signal), and sigpending shows it until then.
+      if (k->act == threadkill::Act::kSend || k->act == threadkill::Act::kPend) {
+        // Left with the thread, here and under SigPostHold, whether it blocks the signal
+        // or not: an action that ignores, set after this, discards it under the same
+        // lock, and nothing brings it back. The thread finds it as it leaves a call with
+        // the signal open (call_leave, deliver_pending_guest_signal), and sigpending
+        // shows it until then.
+        if (k->act == threadkill::Act::kSend) __atomic_fetch_or(&th->sent_open_sigs, bit, __ATOMIC_RELEASE);
+        else __atomic_fetch_and(&th->sent_open_sigs, ~bit, __ATOMIC_RELEASE);
         __atomic_fetch_or(&th->sent_sigs, bit, __ATOMIC_RELEASE);
         __atomic_fetch_or(&th->pending_sigs, bit, __ATOMIC_RELEASE);
+      }
+      // A thread that has it open is made to look now: kPostSignal interrupts the call
+      // it is blocked in, or its own code (idroid_signal_dispatch). Not the signal's own
+      // host number: that would carry the signal a second time, past an action that
+      // ignores set meanwhile, and would meet the host's default once a handler for one
+      // run has had its run. The calling thread itself looks as it leaves this call.
+      if (k->act == threadkill::Act::kSend && th != g_tls_th) {
+        if (syscall(SYS_tgkill, getpid(), th->host_tid, kPostSignal) != 0) k->err = errno;
       }
     }, &k);
   }
@@ -2535,15 +2585,17 @@ int guest_thread_kill(ucontext_t* uc, uint32_t port, int dsig, bool* process) {
 
 bool guest_signal_has_pending(ThreadHost* th) {
   uint32_t mask = th ? th->guest_sigmask : 0;
-  return ((pending_of(th) | pending_of_process()) & ~mask) != 0;
+  uint32_t th_pend = th ? __atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE) : 0;
+  uint32_t gl_pend = __atomic_load_n(&g_pending_guest_sigs, __ATOMIC_ACQUIRE);
+  return ((th_pend | gl_pend) & ~mask) != 0;
 }
 
 uint32_t guest_sigpending(ThreadHost* th) {
   sigset_t host;
   sigemptyset(&host);
   sigpending(&host);
-  const uint32_t th_pend = pending_of(th);
-  const uint32_t gl_pend = pending_of_process();
+  const uint32_t th_pend = th ? __atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE) : 0;
+  const uint32_t gl_pend = __atomic_load_n(&g_pending_guest_sigs, __ATOMIC_ACQUIRE);
   const uint32_t mask = th ? th->guest_sigmask : read_host_sigmask_darwin();
   return sigpending_set(th_pend, gl_pend, host, mask, [](int dsig) {
     return is_deliverable_darwin_sig(dsig) ? proc::darwin_signal_to_linux(dsig) : 0;
@@ -2588,6 +2640,7 @@ void guest_signals_on_fork(ThreadHost* th) {
   if (th) {
     th->pending_sigs = 0;
     th->sent_sigs = 0;
+    th->sent_open_sigs = 0;
     th->wait_masked = 0;
     th->has_sigsuspend_restore = 0;
     th->can_restart = 0;
@@ -2626,6 +2679,7 @@ void guest_signals_on_exec(ThreadHost* th) {
   if (th) {
     th->pending_sigs = 0;
     th->sent_sigs = 0;
+    th->sent_open_sigs = 0;
     th->wait_masked = 0;
     th->has_sigsuspend_restore = 0;
     th->can_restart = 0;

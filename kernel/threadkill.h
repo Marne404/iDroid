@@ -11,9 +11,11 @@
 // meanwhile takes it, an ignoring action set meanwhile discards it (discards_pending), and
 // otherwise its default is taken. The mask is the one the thread waits with while it is in
 // sigsuspend or pselect. A signal the thread leaves open is acted on at once: a caught one
-// goes to the thread's host thread, where ikernel's handler takes it as it takes one from
-// kill(); one that ends the process ends it from ikernel (the host's default would end it
-// without ikernel's leave, and without the log saying who asked).
+// is left pending in the same way and the thread is made to look (a host signal of
+// ikernel's own, kPostSignal, which carries nothing: the signal is where ikernel put it,
+// and gone from there once an action that ignores is set); one that ends the process ends
+// it from ikernel (the host's default would end it without ikernel's leave, and without
+// the log saying who asked).
 //
 // Not as in XNU: a signal whose default is to stop (SIGTSTP, SIGTTIN, SIGTTOU), SIGEMT
 // and a caught signal of a fault (SIGILL, SIGTRAP, SIGFPE, SIGBUS, SIGSEGV, SIGSYS, which
@@ -43,7 +45,7 @@ constexpr Default default_of(int dsig) {
 
 enum class Act {
   kDrop,     // nothing to do: ignored, or open with a default of ignoring
-  kSend,     // caught and open: to the thread's host thread
+  kSend,     // caught and open: pending for the thread, which is made to look
   kEnd,      // open, and nobody catches it: the process ends on it
   kPend,     // blocked by the thread: pending for it
   kProcess,  // SIGKILL and SIGSTOP: nothing of a thread's, as kill() on the process
@@ -74,20 +76,5 @@ constexpr Act decide(int dsig, uint64_t handler, bool deliverable, bool blocked)
 constexpr bool discards_pending(int dsig, uint64_t handler) {
   return handler == 1 || (handler == 0 && default_of(dsig) == Default::kIgnore);
 }
-
-// A signal is pending while it has been posted since the last time an action that ignores
-// was set for it. Each such action is counted (`discards`), and where a signal is left
-// pending, the count at the time is noted with it (`posted_at`). Clearing the pending bit
-// alone would not do: ikernel's handler of a host signal sets the bit some time after the
-// host gave it the signal, and an action set in between has found nothing to clear.
-//
-// The note only grows: of two posts the later one decides, whichever is noted last.
-inline void note_posted(uint32_t* posted_at, uint32_t discards) {
-  uint32_t was = __atomic_load_n(posted_at, __ATOMIC_ACQUIRE);
-  while (static_cast<int32_t>(discards - was) > 0 &&
-         !__atomic_compare_exchange_n(posted_at, &was, discards, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-  }
-}
-constexpr bool posted_since(uint32_t posted_at, uint32_t discards) { return posted_at == discards; }
 
 }  // namespace idroid::threadkill

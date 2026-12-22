@@ -96,32 +96,6 @@ int main() {
   check(!discards_pending(6, kDefault), "SIG_DFL for SIGABRT keeps a pending one");
   check(!discards_pending(15, kDefault), "SIG_DFL for SIGTERM keeps a pending one");
 
-  // A pending signal is one posted since the last ignoring action.
-  {
-    using idroid::threadkill::note_posted;
-    using idroid::threadkill::posted_since;
-    uint32_t discards = 0, posted_at = 0;
-    note_posted(&posted_at, discards);
-    check(posted_since(posted_at, discards), "posted, and nothing ignored it since: pending");
-    ++discards;  // SIG_IGN
-    check(!posted_since(posted_at, discards), "an ignoring action since: gone");
-    check(!posted_since(posted_at, discards), "also when its bit is set only now (a host handler under way)");
-    note_posted(&posted_at, discards);  // sent again
-    check(posted_since(posted_at, discards), "posted after the ignoring action: pending");
-    note_posted(&posted_at, discards - 1);  // the earlier one's handler gets to its note
-    check(posted_since(posted_at, discards), "an earlier post noted late does not take the later one away");
-    ++discards;
-    note_posted(&posted_at, discards - 1);
-    check(!posted_since(posted_at, discards), "nor does it bring a discarded one back");
-    discards = 0xffffffffu;
-    posted_at = 0xfffffffeu;
-    note_posted(&posted_at, discards);
-    ++discards;  // wraps
-    check(!posted_since(posted_at, discards), "the count wraps: still gone");
-    note_posted(&posted_at, discards);
-    check(posted_since(posted_at, discards), "and a post after the wrap is noted");
-  }
-
   if (failures) {
     fprintf(stderr, "threadkilltest: %d failed\n", failures);
     return 1;
