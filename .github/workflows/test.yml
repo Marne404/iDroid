@@ -101,7 +101,7 @@ jobs:
           while IFS= read -r f; do
             case "$f" in
               .github/workflows/test.yml) all "workflow changed" ;;
-              kernel/*|CMakeLists.txt|scripts/build.sh)
+              kernel/*|guest/installer/adhoc_sign.h|CMakeLists.txt|scripts/build.sh)
                 guest=true; bench=true; host=true ;;
               scripts/bench-compare.py)
                 guest=true; bench=true; host_py=true ;;
@@ -295,7 +295,7 @@ jobs:
           esac
           [ "$BASE" != "$(git rev-parse HEAD)" ] || BASE=$(git rev-parse HEAD^)
           echo "base: $(git log -1 --format='%h %s' "$BASE")"
-          TREE=$(git rev-parse "$BASE:kernel" "$BASE:CMakeLists.txt" "$BASE:scripts/build.sh" 2>/dev/null | sha256sum | cut -d' ' -f1)
+          TREE=$(git rev-parse "$BASE:kernel" "$BASE:guest/installer/adhoc_sign.h" "$BASE:CMakeLists.txt" "$BASE:scripts/build.sh" 2>/dev/null | sha256sum | cut -d' ' -f1)
           echo "sha=$BASE" >> "$GITHUB_OUTPUT"
           echo "key=ikernel-base-${NDK_VERSION}-${TREE}" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v6
@@ -330,7 +330,7 @@ jobs:
         id: head-key
         if: github.event_name != 'pull_request'
         run: |
-          TREE=$(git rev-parse HEAD:kernel HEAD:CMakeLists.txt HEAD:scripts/build.sh | sha256sum | cut -d' ' -f1)
+          TREE=$(git rev-parse HEAD:kernel HEAD:guest/installer/adhoc_sign.h HEAD:CMakeLists.txt HEAD:scripts/build.sh | sha256sum | cut -d' ' -f1)
           echo "key=ikernel-base-${NDK_VERSION}-${TREE}" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v6
         id: head-cache
