@@ -75,4 +75,19 @@ constexpr bool discards_pending(int dsig, uint64_t handler) {
   return handler == 1 || (handler == 0 && default_of(dsig) == Default::kIgnore);
 }
 
+// A signal is pending while it has been posted since the last time an action that ignores
+// was set for it. Each such action is counted (`discards`), and where a signal is left
+// pending, the count at the time is noted with it (`posted_at`). Clearing the pending bit
+// alone would not do: ikernel's handler of a host signal sets the bit some time after the
+// host gave it the signal, and an action set in between has found nothing to clear.
+//
+// The note only grows: of two posts the later one decides, whichever is noted last.
+inline void note_posted(uint32_t* posted_at, uint32_t discards) {
+  uint32_t was = __atomic_load_n(posted_at, __ATOMIC_ACQUIRE);
+  while (static_cast<int32_t>(discards - was) > 0 &&
+         !__atomic_compare_exchange_n(posted_at, &was, discards, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+  }
+}
+constexpr bool posted_since(uint32_t posted_at, uint32_t discards) { return posted_at == discards; }
+
 }  // namespace idroid::threadkill

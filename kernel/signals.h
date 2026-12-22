@@ -96,6 +96,9 @@ struct ThreadHost {
   uint32_t sent_sigs;
   uint32_t wait_sigmask;
   int32_t wait_masked;
+  // For each signal (by its Darwin number) how many ignoring actions had been set for it
+  // when what is in pending_sigs of it was posted (threadkill.h, note_posted).
+  uint32_t posted_at[32];
 };
 static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);
 static_assert(__builtin_offsetof(ThreadHost, host_tpidr) == 48);

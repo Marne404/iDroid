@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/select.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -88,9 +89,18 @@ static void* reading(void* arg) {
   return NULL;
 }
 
+// Reads on, whatever interrupts it, until it gets its byte.
+static void* reading_on(void* arg) {
+  struct Worker* w = arg;
+  char byte;
+  atomic_store(&w->ready, 1);
+  while (read(w->pipe[0], &byte, 1) == -1 && errno == EINTR) {}
+  return NULL;
+}
+
 static void start(pthread_t* t, void* (*run)(void*), struct Worker* w) {
   memset(w, 0, sizeof *w);
-  if (run == reading && pipe(w->pipe)) fail("pipe", errno);
+  if ((run == reading || run == reading_on) && pipe(w->pipe)) fail("pipe", errno);
   if (pthread_create(t, NULL, run, w)) {
     fail("pthread_create", 0);
     exit(1);
@@ -270,6 +280,53 @@ static void action_changes_under_pending(void) {
     atomic_store(&action_lock, 0);
   }
   pthread_join(t, NULL);
+  _exit(0);
+}
+// A caught signal sent to a worker that is blocked in read, and then the action set to
+// ignore and to the default: the worker's handler has run by then or the signal is gone,
+// and in neither case does the default end the process. (The worker may be on its way to
+// its handler when the action changes; what it has been handed is discarded with the rest.)
+static void sent_then_ignored(void) {
+  struct Worker w;
+  pthread_t t;
+  start(&t, reading_on, &w);
+  for (int i = 0; i < 3000; ++i) {
+    catch(SIGUSR2);
+    if (pthread_kill(t, SIGUSR2)) _exit(9);
+    for (volatile int spin = 0; spin < (i & 63) * 8; ++spin) {}
+    signal(SIGUSR2, SIG_IGN);
+    signal(SIGUSR2, SIG_DFL);
+  }
+  if (write(w.pipe[1], "x", 1) != 1) _exit(8);
+  pthread_join(t, NULL);
+  _exit(0);
+}
+
+// getppid by the instruction itself, not through libsystem: a call ikernel takes by the
+// trap whose host handler is its own.
+static long trapped_getppid(void) {
+  register long number __asm__("x16") = SYS_getppid;
+  register long result __asm__("x0");
+  __asm__ volatile("svc #0x80" : "=r"(result) : "r"(number) : "x1", "cc", "memory");
+  return result;
+}
+
+// A SIGSYS that waited is taken by a handler that is set for one signal only: the action
+// is the default again afterwards, and system calls go on as before.
+static void one_shot_takes_sigsys(void) {
+  struct sigaction sa, now;
+  atomic_store(&runs, 0);
+  block(SIGSYS, SIG_BLOCK);
+  if (pthread_kill(pthread_self(), SIGSYS)) _exit(9);
+  memset(&sa, 0, sizeof sa);
+  sa.sa_handler = on_signal;
+  sa.sa_flags = SA_RESETHAND;
+  sigemptyset(&sa.sa_mask);
+  if (sigaction(SIGSYS, &sa, NULL)) _exit(9);
+  block(SIGSYS, SIG_UNBLOCK);
+  if (atomic_load(&runs) != 1) _exit(4);
+  if (sigaction(SIGSYS, NULL, &now) || now.sa_handler != SIG_DFL) _exit(5);
+  if (trapped_getppid() != getppid()) _exit(6);
   _exit(0);
 }
 static void caught_abort_to_default(void) {
@@ -471,6 +528,10 @@ int main(void) {
   if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) fail("the action changes under a pending signal", status);
   status = child_status(cont_leaves_pselect);
   if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) fail("pselect: a default SIGCONT that waited does not end it", status);
+  status = child_status(sent_then_ignored);
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) fail("a signal sent to a reader, then ignored, is gone", status);
+  status = child_status(one_shot_takes_sigsys);
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) fail("a one-shot handler takes a SIGSYS that waited", status);
   status = child_status(caught_abort_to_default);
   if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGABRT) fail("a pending SIGABRT set to its default ends the process", status);
 
