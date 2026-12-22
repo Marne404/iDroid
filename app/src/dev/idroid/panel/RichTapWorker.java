@@ -3,6 +3,7 @@
 package dev.idroid.panel;
 
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 /**
@@ -15,7 +16,7 @@ import java.util.function.Consumer;
 final class RichTapWorker implements Thread.UncaughtExceptionHandler {
     private final Executor worker;  // null where the player's was not found: nothing to guard
     private final Consumer<Throwable> report;
-    private volatile boolean failed;
+    private final AtomicBoolean failed = new AtomicBoolean();
 
     /** The report is of the first failure only, and made on the worker's thread. */
     RichTapWorker(Executor worker, Consumer<Throwable> report) {
@@ -33,7 +34,7 @@ final class RichTapWorker implements Thread.UncaughtExceptionHandler {
     }
 
     /** Whether a call of the player's has thrown on the worker. */
-    boolean failed() { return failed; }
+    boolean failed() { return failed.get(); }
 
     @Override
     public void uncaughtException(Thread t, Throwable e) {
@@ -43,8 +44,8 @@ final class RichTapWorker implements Thread.UncaughtExceptionHandler {
             t.getThreadGroup().uncaughtException(t, e);
             return;
         }
-        boolean first = !failed;
-        failed = true;
-        if (first) report.accept(e);
+        // One report, also where the thread that replaced a failed one fails while that one
+        // is still here.
+        if (failed.compareAndSet(false, true)) report.accept(e);
     }
 }

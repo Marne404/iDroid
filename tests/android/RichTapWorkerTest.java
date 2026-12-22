@@ -83,7 +83,9 @@ public final class RichTapWorkerTest {
         t.thrown = new NullPointerException("from the vibrator service");
         t.tap();
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
-        while (!t.guard.failed() && fatal.isEmpty() && System.nanoTime() < deadline) Thread.sleep(1);
+        // (The worker marks the failure, then reports it: both are waited for.)
+        while ((!t.guard.failed() || t.reports.get() == 0) && fatal.isEmpty() && System.nanoTime() < deadline)
+            Thread.sleep(1);
         t.expect("failing start", 1, 1, 0, true);
         // The next taps are Android's own, and nothing more is queued for the player.
         t.thrown = null;
