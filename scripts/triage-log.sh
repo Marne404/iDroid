@@ -4,7 +4,7 @@
 # so a boot's crashes are read as a table instead of a scroll:
 #   scripts/triage-log.sh [--all-crashes] ikernel.log
 # --all-crashes lists every guest crash group instead of the first 30.
-# Kinds: guest crashes (a fault or a breakpoint: the guest's own code), aborts with a reason
+# Kinds: guest crashes (a fault, a breakpoint or abort(): the guest's own code), aborts with a reason
 # (the guest gave up and said why), library messages (uncaught exceptions, libc's abort text),
 # processes ended by another guest's SIGKILL (launchd, RunningBoard: iOS's own housekeeping),
 # host signal observations (the sender is unknown: Android, a vendor's process manager), faults that were only reported
@@ -37,7 +37,7 @@ count() { rank | head -n "${1:-30}"; }
 
 section "guest crashes (program, signal, pc)"
 grep -aE '^ikernel: guest .* pid [0-9]+\): signal .* pc ' "$L" |
-  sed -E 's/^ikernel: guest (fault|breakpoint \(brk\)|illegal instruction) \((.*) pid [0-9]+\): (signal [0-9]+) code -?[0-9]+ pc (0x[0-9a-f]+|0).*/\2  \3  pc \4/' | "$crash_count"
+  sed -E 's/^ikernel: guest (fault|breakpoint \(brk\)|illegal instruction|abort) \((.*) pid [0-9]+\): (signal [0-9]+) code -?[0-9]+ pc (0x[0-9a-f]+|0).*/\2  \3  pc \4/' | "$crash_count"
 
 # signals.cpp records faults outside guest code separately. The address and
 # link register can vary between occurrences at the same program counter.

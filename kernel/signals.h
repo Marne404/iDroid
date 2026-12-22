@@ -187,6 +187,11 @@ int guest_masked_poll(ThreadHost* th, uint32_t dmask, pollfd* fds, nfds_t count,
 int guest_sigaltstack(ThreadHost* th, uint64_t nss_addr, uint64_t oss_addr);
 bool guest_sigreturn(ThreadHost* th, ucontext_t* uc, uint64_t uctx_addr, int infostyle, int* err_out);
 bool guest_signal_is_caught(int dsig);
+// __pthread_kill(thread_port, dsig) from the thread whose call uc is: the signal goes to
+// that one thread of this process (kernel/threadkill.h). A Darwin errno, or 0; *process is
+// set for SIGKILL and SIGSTOP, which the caller sends to the process as kill() does. Does
+// not return when the signal ends the process.
+int guest_thread_kill(ucontext_t* uc, uint32_t port, int dsig, bool* process);
 bool guest_signal_has_pending(ThreadHost* th);
 // The signals pending for the thread and blocked (sigpending), as a Darwin 32-bit mask.
 uint32_t guest_sigpending(ThreadHost* th);

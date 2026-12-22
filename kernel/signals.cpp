@@ -44,6 +44,7 @@
 #include "proc.h"
 #include "shm.h"
 #include "sigpending.h"
+#include "threadkill.h"
 #include "threads.h"
 #include "trap.h"
 #include "vm.h"
@@ -59,6 +60,8 @@ namespace idroid {
 namespace d = darwin;
 
 namespace {
+void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why);
+
 // Host-TLS mirror of this thread's ThreadHost so idroid_enter_guest_regs can load
 // ThreadHost* into TPIDR_EL0 even when called from a regular host pthread stack.
 thread_local ThreadHost* g_tls_th = nullptr;
@@ -447,7 +450,9 @@ bool deliver_guest_signal_frame(ThreadHost* th, ucontext_t* uc, int dsig, const 
     frame.si.addr = reinterpret_cast<uint64_t>(lsi->si_addr);
   } else if (lsi) {
     frame.si.err = lsi->si_errno ? d::err(lsi->si_errno) : 0;
-    frame.si.code = lsi->si_code;
+    // One sent to a thread (__pthread_kill, by the host's tgkill) is a sender's like
+    // kill()'s: XNU's si_code for both is 0, where Linux marks the first SI_TKILL.
+    frame.si.code = lsi->si_code == SI_TKILL ? 0 : lsi->si_code;
     frame.si.pid = sender_pid;
     frame.si.uid = lsi->si_uid;
     frame.si.status = lsi->si_status;
@@ -549,6 +554,23 @@ bool deliver_guest_fault(int sig, siginfo_t* si, ucontext_t* uc) {
                                    th->guest_sigmask, true);
 }
 
+// The process ends on dsig, which nobody catches, from the thread that finds it so: with
+// ikernel's leave, and for SIGABRT (abort()) the report a fault gets, from where the
+// program stands.
+[[noreturn]] void end_on_guest_signal(ucontext_t* uc, int dsig, int lsig) {
+  if (dsig == 6 /*SIGABRT*/) {
+    siginfo_t si{};
+    si.si_signo = SIGABRT;
+    crash_report(SIGABRT, &si, uc, "abort");
+  }
+  // trap::guest_crashed raises it on this thread, whose host mask may block it.
+  sigset_t open;
+  sigemptyset(&open);
+  sigaddset(&open, lsig);
+  pthread_sigmask(SIG_UNBLOCK, &open, nullptr);
+  trap::guest_crashed(lsig);
+}
+
 __attribute__((noinline)) void deliver_pending_guest_signal(ThreadHost* th, ucontext_t* uc) {
   if (__atomic_exchange_n(&g_need_reap_children, 0, __ATOMIC_ACQ_REL) ||
       (g_sigchld_autoreap.load(std::memory_order_acquire) &&
@@ -595,6 +617,12 @@ __attribute__((noinline)) void deliver_pending_guest_signal(ThreadHost* th, ucon
         int lsig = proc::darwin_signal_to_linux(dsig);
         if (lsig > 0) signal(lsig, SIG_DFL);
       }
+    }
+    if (act.handler == 0 && threadkill::default_of(dsig) == threadkill::Default::kEnd) {
+      // Pending, now open, and nobody catches it (__pthread_kill left it for a thread
+      // that blocked it, or its handler is gone since it came): its default.
+      const int lsig = proc::darwin_signal_to_linux(dsig);
+      if (lsig > 0) end_on_guest_signal(uc, dsig, lsig);
     }
     siginfo_t si_copy = g_pending_siginfo[dsig];
     int32_t sender_pid = g_pending_sender_pid[dsig];
@@ -2279,6 +2307,70 @@ bool guest_signal_is_caught(int dsig) {
   if (dsig < 1 || dsig > 31 || !is_deliverable_darwin_sig(dsig)) return false;
   SigActHold h;
   return g_guest_actions[dsig].handler > 1 && g_guest_actions[dsig].tramp != 0;
+}
+
+int guest_thread_kill(ucontext_t* uc, uint32_t port, int dsig, bool* process) {
+  *process = false;
+  const bool valid = static_cast<uint32_t>(dsig) < 32;
+  struct Kill {
+    int dsig, lsig;
+    uint64_t handler;
+    bool deliverable, wanted;
+    threadkill::Act act;
+    int err;
+  } k{dsig, 0, 0, false, valid && dsig != 0, threadkill::Act::kDrop, 0};
+  if (k.wanted) {
+    k.deliverable = is_deliverable_darwin_sig(dsig);
+    k.lsig = proc::darwin_signal_to_linux(dsig);
+    {
+      SigActHold h;
+      k.handler = g_guest_actions[dsig].handler;
+    }
+    // A signal ignored since before this program began is the host's record alone, as
+    // guest_sigaction reads it.
+    struct sigaction cur{};
+    if (k.handler == 0 && k.deliverable && k.lsig > 0 && sigaction(k.lsig, nullptr, &cur) == 0 &&
+        cur.sa_handler == SIG_IGN)
+      k.handler = 1;
+  }
+  // Decided and sent while the lookup holds the thread, so that the host thread is still
+  // the one named.
+  const bool found = thread_with_port(port, [](ThreadHost* th, void* ctx) {
+    auto* k = static_cast<Kill*>(ctx);
+    if (!k->wanted) return;
+    const uint32_t bit = 1u << (k->dsig - 1);
+    k->act = threadkill::decide(k->dsig, k->handler, k->deliverable, (th->guest_sigmask & bit) != 0);
+    // SIGEMT has no host signal to end the process on.
+    if ((k->act == threadkill::Act::kEnd || k->act == threadkill::Act::kPend) && k->lsig <= 0)
+      k->act = threadkill::Act::kLeft;
+    if (k->act == threadkill::Act::kSend) {
+      if (syscall(SYS_tgkill, getpid(), th->host_tid, k->lsig) != 0) k->err = errno;
+    } else if (k->act == threadkill::Act::kPend) {
+      // call_leave finds it there once the thread's mask is open (deliver_pending_guest_signal).
+      __atomic_fetch_or(&th->pending_sigs, bit, __ATOMIC_RELEASE);
+    }
+  }, &k);
+  // XNU's order: a port that names no thread of this task before a number that is no signal.
+  if (!found) return d::ESRCH_;
+  if (!valid) return d::EINVAL_;
+  if (!k.wanted) return 0;
+  switch (k.act) {
+    case threadkill::Act::kDrop:
+    case threadkill::Act::kPend:
+      return 0;
+    case threadkill::Act::kSend:
+      return k.err == ESRCH ? d::ESRCH_ : 0;
+    case threadkill::Act::kProcess:
+      *process = true;
+      return 0;
+    case threadkill::Act::kLeft:
+      ILOG(kMissing, "__pthread_kill: signal %d is not sent", dsig);
+      return 0;
+    case threadkill::Act::kEnd:
+      break;
+  }
+  // Whichever thread was named: the default is the process's.
+  end_on_guest_signal(uc, dsig, k.lsig);
 }
 
 bool guest_signal_has_pending(ThreadHost* th) {

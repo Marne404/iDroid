@@ -15,7 +15,8 @@ public class AppCrashesTest {
             "/private/var/containers/Bundle/Application/10000000-1234-1234-bcde-0123456789AB/";
 
     private static String report(String path, int signal) {
-        String why = signal == 5 ? "breakpoint (brk)" : signal == 4 ? "illegal instruction" : "fault";
+        String why = signal == 5 ? "breakpoint (brk)" : signal == 4 ? "illegal instruction"
+                : signal == 6 ? "abort" : "fault";
         return "ikernel: guest " + why + " (" + path + " pid 42): signal " + signal
                 + " code -1 pc 0xabcdef lr 0x40 sp 0x120 fault 0\n";
     }
@@ -49,11 +50,17 @@ public class AppCrashesTest {
             expect(groups.get(0), "Some App", false, "SIGFPE", 1);
             expect(groups.get(1), "Some App", false, "SIGBUS", 1);
             expect(groups.get(2), "Some App", false, "SIGILL", 1);
+            groups = read(file, report(path, 6) + app + report(path, 6));
+            if (groups.size() != 2) throw new AssertionError();
+            expect(groups.get(0), "Some App", false, "SIGABRT", 2);
+            expect(groups.get(1), "Test", false, "SIGSEGV", 1);
 
             String invalid = "a message: " + app + report("/usr/libexec/helper", 11)
                     + report("/tmp/Test.app/Test", 7) + report(APPS + "Test.app/other", 11)
                     + app.replace("fault 0", "fault 0 extra") + ext.replace("signal 5", "signal 11")
                     + ext.replace("breakpoint (brk)", "exit") + report(path, 9)
+                    + report(path, 6).replace("guest abort", "guest fault")
+                    + report(path, 11).replace("guest fault", "guest abort")
                     + "ikernel: guest process ends on signal 11\n";
             for (String name : new String[]{"mail@example.org", "a/b", "Data0x123", "a123456789",
                     "Row\u202eTest", "Test%p", "abcDE1234567", "App\nOther", "Person\tName"})
