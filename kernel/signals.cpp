@@ -85,6 +85,13 @@ static bool is_deliverable_darwin_sig(int dsig) {
   return false;
 }
 
+// The host's action for a guest signal that is at its default. Linux ends a process on
+// SIGIO, which Darwin ignores: a SIGIO from kill(), or one still on its way to a thread
+// when its handler is taken away, would meet that default. So the host ignores it for as
+// long as the guest's own record says default; that the host ignores SIGIO therefore says
+// nothing of an action from before the program began, as it does of the other signals.
+static sighandler_t host_default_action(int dsig) { return dsig == 23 /*SIGIO*/ ? SIG_IGN : SIG_DFL; }
+
 static int deliverable_linux_to_darwin(int lsig) {
   if (lsig == SIGSYS || lsig == SIGSEGV || lsig == SIGBUS || lsig == SIGILL ||
       lsig == SIGTRAP || lsig == SIGFPE || lsig == kDumpSignal || lsig == kSuspendSignal ||
@@ -609,20 +616,22 @@ __attribute__((noinline)) void deliver_pending_guest_signal(ThreadHost* th, ucon
     uint32_t bit = 1u << (dsig - 1);
     if (!(avail & bit)) continue;
     bool claimed = false, own = false;
-    if (th_pend & bit) {
-      if (__atomic_fetch_and(&th->pending_sigs, ~bit, __ATOMIC_ACQ_REL) & bit) {
-        claimed = true;
-        own = (__atomic_fetch_and(&th->sent_sigs, ~bit, __ATOMIC_ACQ_REL) & bit) != 0;
-      }
-    }
-    if (!claimed && (gl_pend & bit)) {
-      if (__atomic_fetch_and(&g_pending_guest_sigs, ~bit, __ATOMIC_ACQ_REL) & bit) claimed = true;
-    }
-    if (!claimed) continue;
-
     GuestSigAction act{};
     {
+      // Taken and the action read in one piece against guest_sigaction, which forgets a
+      // pending signal under this lock when it sets an action that ignores: the signal is
+      // either gone by then, or goes with the action that held when it was taken.
       SigActHold h;
+      if (th_pend & bit) {
+        if (__atomic_fetch_and(&th->pending_sigs, ~bit, __ATOMIC_ACQ_REL) & bit) {
+          claimed = true;
+          own = (__atomic_fetch_and(&th->sent_sigs, ~bit, __ATOMIC_ACQ_REL) & bit) != 0;
+        }
+      }
+      if (!claimed && (gl_pend & bit)) {
+        if (__atomic_fetch_and(&g_pending_guest_sigs, ~bit, __ATOMIC_ACQ_REL) & bit) claimed = true;
+      }
+      if (!claimed) continue;
       act = g_guest_actions[dsig];
       if (act.handler > 1 && (act.flags & kDarwinSaResethand)) {
         g_guest_actions[dsig] = {};
@@ -631,7 +640,7 @@ __attribute__((noinline)) void deliver_pending_guest_signal(ThreadHost* th, ucon
           g_sigchld_caught.store(false, std::memory_order_release);
         }
         int lsig = proc::darwin_signal_to_linux(dsig);
-        if (lsig > 0) signal(lsig, SIG_DFL);
+        if (lsig > 0) signal(lsig, host_default_action(dsig));
       }
     }
     if (act.handler == 0 && threadkill::default_of(dsig) == threadkill::Default::kEnd) {
@@ -643,14 +652,14 @@ __attribute__((noinline)) void deliver_pending_guest_signal(ThreadHost* th, ucon
     siginfo_t si_copy = g_pending_siginfo[dsig];
     int32_t sender_pid = g_pending_sender_pid[dsig];
     if (own) {
-      // __pthread_kill's: no host signal carried it, so the sender is said here, a thread
-      // of this process, as the host says it of one it carries.
+      // __pthread_kill's, which waited: no host signal carried it, and what is kept of the
+      // last one that did is another signal's. XNU notes a sender only for a signal that
+      // is caught and open when it is sent (psignal_internal); a handler that takes one
+      // which waited is told of none.
       si_copy = {};
       si_copy.si_signo = proc::darwin_signal_to_linux(dsig);
       si_copy.si_code = SI_USER;
-      si_copy.si_pid = getpid();
-      si_copy.si_uid = getuid();
-      sender_pid = translate_sender_pid(&si_copy);
+      sender_pid = 0;
     }
     if (act.handler > 1 && act.tramp) {
       th->has_sigsuspend_restore = 0;
@@ -1838,7 +1847,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
           g_sigchld_autoreap.store(false, std::memory_order_release);
           g_sigchld_caught.store(false, std::memory_order_release);
         }
-        signal(sig, SIG_DFL);
+        signal(sig, host_default_action(dsig));
       }
       g_sigact_lock.store(0, std::memory_order_release);
       if (act.handler > 1 && act.tramp) {
@@ -2075,6 +2084,9 @@ void install_signal_handlers() {
   sa.sa_flags |= SA_RESTART;
   if (sigaction(kDumpSignal, &sa, nullptr) != 0) fatal("sigaction %d", kDumpSignal);
   if (sigaction(kSuspendSignal, &sa, nullptr) != 0) fatal("sigaction %d", kSuspendSignal);
+  // The guest's actions begin at their defaults, and every process made from this one
+  // takes the host's over.
+  signal(SIGIO, host_default_action(23));
   dump_signal_mask(SIG_BLOCK);
 }
 
@@ -2101,7 +2113,8 @@ int guest_sigaction(int dsig, uint64_t nsa_addr, uint64_t osa_addr) {
     SigPostHold post;
     SigActHold h;
     old_act = g_guest_actions[dsig];
-    if (old_act.handler == 0 && is_deliverable_darwin_sig(dsig)) {
+    // (Not where the host's ignoring stands for the guest's default.)
+    if (old_act.handler == 0 && is_deliverable_darwin_sig(dsig) && host_default_action(dsig) != SIG_IGN) {
       int lsig = proc::darwin_signal_to_linux(dsig);
       struct sigaction cur{};
       if (lsig > 0 && sigaction(lsig, nullptr, &cur) == 0 && cur.sa_handler == SIG_IGN)
@@ -2138,7 +2151,7 @@ int guest_sigaction(int dsig, uint64_t nsa_addr, uint64_t osa_addr) {
               sigaction(lsig, &sa, nullptr);
             }
           } else if (new_act.handler == 0 || new_act.handler == 1) {
-            sa.sa_handler = (new_act.handler == 1) ? SIG_IGN : SIG_DFL;
+            sa.sa_handler = (new_act.handler == 1) ? SIG_IGN : host_default_action(dsig);
             sigaction(lsig, &sa, nullptr);
           } else if (new_act.tramp && vm::in_guest(new_act.tramp)) {
             // Do not set Linux SA_RESTART: caught signals must interrupt blocking host
@@ -2205,6 +2218,27 @@ int guest_sigprocmask(ThreadHost* th, int how, uint64_t set_addr, uint64_t oset_
 // Both sigsuspend and masked pselect must check already queued guest signals
 // and atomically switch the host mask when sleeping. A null array denotes
 // sigsuspend (pselect supplies its stack buffer even for zero descriptors).
+// Pending signals that `blocked` leaves open and that the action now set ignores are
+// forgotten: a wait is not ended for a signal that does nothing, as XNU drops such a one
+// when it looks for a signal to take (issignal_locked) and sleeps on. A SIGCONT that
+// waited with its default is the case.
+static void forget_ignored_pending(ThreadHost* th, uint32_t blocked) {
+  uint32_t pend = (th ? __atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE) : 0) |
+                  __atomic_load_n(&g_pending_guest_sigs, __ATOMIC_ACQUIRE);
+  pend &= ~blocked;
+  if (!pend) return;
+  SigActHold h;
+  for (int dsig = 1; dsig <= 31; ++dsig) {
+    const uint32_t bit = 1u << (dsig - 1);
+    if (!(pend & bit) || !threadkill::discards_pending(dsig, g_guest_actions[dsig].handler)) continue;
+    if (th) {
+      __atomic_fetch_and(&th->pending_sigs, ~bit, __ATOMIC_ACQ_REL);
+      __atomic_fetch_and(&th->sent_sigs, ~bit, __ATOMIC_ACQ_REL);
+    }
+    __atomic_fetch_and(&g_pending_guest_sigs, ~bit, __ATOMIC_ACQ_REL);
+  }
+}
+
 static int masked_wait(ThreadHost* th, uint32_t dmask, pollfd* fds, nfds_t count, int timeout) {
   dmask &= ~kUncatchableDarwinMask;
   const uint32_t old_dmask = th ? th->guest_sigmask : read_host_sigmask_darwin();
@@ -2248,6 +2282,7 @@ static int masked_wait(ThreadHost* th, uint32_t dmask, pollfd* fds, nfds_t count
          !g_sigchld_caught.load(std::memory_order_acquire) && proc::take_child_exited())) {
       proc::reap_auto_reaped_children();
     }
+    forget_ignored_pending(th, dmask);
     uint32_t th_pend = th ? __atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE) : 0;
     uint32_t gl_pend = __atomic_load_n(&g_pending_guest_sigs, __ATOMIC_ACQUIRE);
     int result = -1, error = EINTR;
@@ -2400,8 +2435,8 @@ int guest_thread_kill(ucontext_t* uc, uint32_t port, int dsig, bool* process) {
       // A signal ignored since before this program began is the host's record alone, as
       // guest_sigaction reads it.
       struct sigaction cur{};
-      if (k.handler == 0 && k.deliverable && k.lsig > 0 && sigaction(k.lsig, nullptr, &cur) == 0 &&
-          cur.sa_handler == SIG_IGN)
+      if (k.handler == 0 && k.deliverable && host_default_action(dsig) != SIG_IGN && k.lsig > 0 &&
+          sigaction(k.lsig, nullptr, &cur) == 0 && cur.sa_handler == SIG_IGN)
         k.handler = 1;
     }
     // Decided and sent while the lookup holds the thread, so that the host thread is still
@@ -2490,7 +2525,7 @@ void guest_signals_reset_default(uint32_t dmask) {
       g_sigchld_caught.store(false, std::memory_order_release);
     }
     int lsig = proc::darwin_signal_to_linux(dsig);
-    if (lsig > 0) signal(lsig, SIG_DFL);
+    if (lsig > 0) signal(lsig, host_default_action(dsig));
   }
 }
 
@@ -2532,7 +2567,7 @@ void guest_signals_on_exec(ThreadHost* th) {
         }
         if (is_deliverable_darwin_sig(dsig)) {
           int lsig = proc::darwin_signal_to_linux(dsig);
-          if (lsig > 0) signal(lsig, SIG_DFL);
+          if (lsig > 0) signal(lsig, host_default_action(dsig));
         }
       }
     }
