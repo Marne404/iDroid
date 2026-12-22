@@ -6,7 +6,10 @@
 // whichever thread was named, and once the thread opens its mask if it blocked it.
 // raise() is pthread_kill(pthread_self()) in Apple's libc and abort() ends through it,
 // so a raised signal that is caught runs its handler before raise returns, and an abort
-// ends the process with SIGABRT.
+// ends the process with SIGABRT. A signal that waits is the thread's own affair until its
+// mask opens: an ignoring action set meanwhile forgets it, a handler set meanwhile takes
+// it and is told this process as the sender, and the mask a pselect waits with is the one
+// that counts while it waits.
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
@@ -14,7 +17,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/select.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static _Atomic(pthread_t) ran_on;
@@ -93,15 +98,28 @@ static void start(pthread_t* t, void* (*run)(void*), struct Worker* w) {
   if (!atomic_load(&w->ready)) fail("worker starts", 0);
 }
 
-// What a child that runs `body` ends with, as waitpid tells it.
+// What a child that runs `body` ends with, as waitpid tells it, and in `notes` what it
+// noted on the way (note()).
+static int note_fd = -1;
+static char notes[8];
+static void note(char c) {
+  if (write(note_fd, &c, 1) != 1) _exit(8);
+}
 static int child_status(void (*body)(void)) {
-  int status = -1;
+  int status = -1, p[2];
+  memset(notes, 0, sizeof notes);
+  if (pipe(p)) return -1;
   pid_t pid = fork();
   if (pid == 0) {
+    close(p[0]);
+    note_fd = p[1];
     body();
     _exit(3);  // the signal did not end it
   }
-  if (pid < 0 || waitpid(pid, &status, 0) != pid) return -1;
+  close(p[1]);
+  if (pid < 0 || waitpid(pid, &status, 0) != pid) status = -1;
+  else if (read(p[0], notes, sizeof notes - 1) < 0) status = -1;  // the child is gone: no wait
+  close(p[0]);
   return status;
 }
 
@@ -144,6 +162,93 @@ static void term_to_worker(void) {
   pthread_kill(t, SIGTERM);
   usleep(2000000);
 }
+static void block(int sig, int how) {
+  sigset_t set;
+  sigemptyset(&set);
+  sigaddset(&set, sig);
+  pthread_sigmask(how, &set, NULL);
+}
+static int is_pending(int sig) {
+  sigset_t pending;
+  sigemptyset(&pending);
+  sigpending(&pending);
+  return sigismember(&pending, sig);
+}
+// Pending, then ignored: forgotten, and the default set again does not bring it back.
+static void ignore_forgets_pending(void) {
+  block(SIGTERM, SIG_BLOCK);
+  raise(SIGTERM);
+  if (!is_pending(SIGTERM)) _exit(4);
+  signal(SIGTERM, SIG_IGN);
+  if (is_pending(SIGTERM)) _exit(6);
+  signal(SIGTERM, SIG_DFL);
+  block(SIGTERM, SIG_UNBLOCK);
+  _exit(0);
+}
+// Caught and blocked, then its default set again before the mask opens: the default is
+// Darwin's. SIGIO is ignored by default (the host would end the process on it), and
+// setting that default forgets the pending one; SIGABRT ends the process.
+static void caught_io_to_default(void) {
+  const int before = atomic_load(&runs);
+  catch(SIGIO);
+  block(SIGIO, SIG_BLOCK);
+  pthread_kill(pthread_self(), SIGIO);
+  if (!is_pending(SIGIO)) _exit(4);
+  signal(SIGIO, SIG_DFL);
+  if (is_pending(SIGIO)) _exit(6);
+  block(SIGIO, SIG_UNBLOCK);
+  _exit(atomic_load(&runs) != before ? 7 : 0);
+}
+static void caught_abort_to_default(void) {
+  catch(SIGABRT);
+  block(SIGABRT, SIG_BLOCK);
+  pthread_kill(pthread_self(), SIGABRT);
+  signal(SIGABRT, SIG_DFL);
+  block(SIGABRT, SIG_UNBLOCK);
+  _exit(5);
+}
+// In pselect with `arg`'s mask for three seconds at most.
+static void* selecting(void* arg) {
+  struct Worker* w = arg;
+  sigset_t mask;
+  struct timespec limit = {3, 0};
+  sigemptyset(&mask);
+  if (w->pipe[0]) sigaddset(&mask, SIGTERM);  // pipe[0] says which mask here
+  else block(SIGTERM, SIG_BLOCK);
+  atomic_store(&w->ready, 1);
+  pselect(0, NULL, NULL, NULL, &limit, &mask);
+  atomic_store(&w->returned, 1);
+  return NULL;
+}
+static void start_selecting(pthread_t* t, struct Worker* w, int block_in_wait) {
+  memset(w, 0, sizeof *w);
+  w->pipe[0] = block_in_wait;
+  if (pthread_create(t, NULL, selecting, w)) _exit(9);
+  for (int i = 0; i < 5000 && !atomic_load(&w->ready); ++i) usleep(1000);
+  usleep(200000);  // from `ready` into pselect
+}
+// A worker that leaves SIGTERM open, in a pselect whose mask blocks it: the signal waits
+// for the pselect to end (pthread_kill comes back, noted), and the process ends on it once
+// a caught signal has ended the wait and the worker's own mask is back.
+static void term_blocked_by_pselect(void) {
+  struct Worker w;
+  pthread_t t;
+  catch(SIGUSR1);
+  start_selecting(&t, &w, 1);
+  pthread_kill(t, SIGTERM);
+  note('k');
+  if (atomic_load(&w.returned)) note('r');  // the wait was over before the signal: no test
+  pthread_kill(t, SIGUSR1);
+  usleep(2000000);
+}
+// The other way round: the worker blocks SIGTERM, and its pselect waits with it open.
+static void term_opened_by_pselect(void) {
+  struct Worker w;
+  pthread_t t;
+  start_selecting(&t, &w, 0);
+  pthread_kill(t, SIGTERM);
+  usleep(1500000);
+}
 static void raise_segv(void) { raise(SIGSEGV); }
 static void kill_self_thread(void) { pthread_kill(pthread_self(), SIGKILL); }
 static void raise_ignored_by_default(void) {
@@ -152,6 +257,51 @@ static void raise_ignored_by_default(void) {
   raise(SIGIO);
   raise(SIGWINCH);
   _exit(0);
+}
+
+// Who a handler is told sent the signal.
+static atomic_int told_signo, told_code, told_pid;
+static void on_info(int sig, siginfo_t* si, void* uc) {
+  (void)uc;
+  atomic_store(&told_signo, si->si_signo);
+  atomic_store(&told_code, si->si_code);
+  atomic_store(&told_pid, si->si_pid);
+  on_signal(sig);
+}
+static void catch_info(int sig) {
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_sigaction = on_info;
+  sa.sa_flags = SA_SIGINFO;
+  sigaction(sig, &sa, NULL);
+}
+static void check_told(const char* what, int sig, int ran_before) {
+  if (atomic_load(&runs) != ran_before + 1) fail(what, atomic_load(&runs));
+  else if (atomic_load(&told_signo) != sig || atomic_load(&told_code) != 0 ||
+           atomic_load(&told_pid) != getpid())
+    fail(what, atomic_load(&told_pid) * 100 + atomic_load(&told_code));
+  atomic_store(&told_pid, -1);
+}
+
+// Blocks and opens SIGUSR1 over and over while the main thread sends it, once a round,
+// and after opening makes no system call until the handler has run: a signal that was
+// left pending just as the mask opened would have nothing to bring it out.
+enum { kRounds = 400 };
+static void* toggling(void* arg) {
+  struct Worker* w = arg;
+  atomic_store(&w->ready, 1);
+  for (int round = 1; round <= kRounds; ++round) {
+    const int before = atomic_load(&runs);
+    block(SIGUSR1, SIG_BLOCK);
+    atomic_store(&w->go, round);  // the main thread sends now
+    for (volatile int i = 0; i < (round % 40) * 300; ++i) {}
+    block(SIGUSR1, SIG_UNBLOCK);
+    for (volatile long spin = 0; spin < 300000000 && atomic_load(&runs) == before; ++spin) {}
+    if (atomic_load(&runs) == before) atomic_fetch_add(&w->pending, 1);  // lost
+    atomic_store(&w->returned, round);
+    while (atomic_load(&w->interrupted) < round) {}  // until the main thread has seen it
+  }
+  return NULL;
 }
 
 int main(void) {
@@ -232,6 +382,67 @@ int main(void) {
   if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) fail("SIGKILL to a thread ends the process", status);
   status = child_status(raise_ignored_by_default);
   if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) fail("signals ignored by default", status);
+
+  // A pending signal and the action set under it.
+  status = child_status(ignore_forgets_pending);
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) fail("SIG_IGN forgets a pending SIGTERM", status);
+  status = child_status(caught_io_to_default);
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) fail("a pending SIGIO set to its default is forgotten", status);
+  status = child_status(caught_abort_to_default);
+  if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGABRT) fail("a pending SIGABRT set to its default ends the process", status);
+
+  // The mask a pselect waits with.
+  status = child_status(term_blocked_by_pselect);
+  if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGTERM) fail("pselect: the process ends once the wait is over", status);
+  if (strcmp(notes, "k")) fail("pselect: a signal its mask blocks waits", notes[0] * 256 + notes[1]);
+  status = child_status(term_opened_by_pselect);
+  if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGTERM) fail("pselect: a signal its mask opens ends the process", status);
+
+  // The sender a handler is told: this process, with si_code 0, also for a signal that
+  // waited with no handler set. Another process sends both signals first, so that what
+  // is kept of a signal's last sender is not this process.
+  catch_info(SIGUSR1);
+  catch_info(SIGUSR2);
+  before = atomic_load(&runs);
+  pid_t other = fork();
+  if (other == 0) {
+    kill(getppid(), SIGUSR1);
+    kill(getppid(), SIGUSR2);
+    _exit(0);
+  }
+  while (waitpid(other, &status, 0) < 0 && errno == EINTR) {}
+  if (wait_runs(before + 2) != before + 2) fail("a child's signals", atomic_load(&runs));
+  signal(SIGUSR1, SIG_DFL);
+  before = atomic_load(&runs);
+  if (pthread_kill(self, SIGUSR2)) fail("pthread_kill to itself", 0);
+  check_told("sender: open", SIGUSR2, before);
+  before = atomic_load(&runs);
+  block(SIGUSR2, SIG_BLOCK);
+  pthread_kill(self, SIGUSR2);
+  if (atomic_load(&runs) != before) fail("sender: blocked does not run", atomic_load(&runs));
+  block(SIGUSR2, SIG_UNBLOCK);
+  check_told("sender: caught and blocked", SIGUSR2, before);
+  before = atomic_load(&runs);
+  block(SIGUSR1, SIG_BLOCK);
+  pthread_kill(self, SIGUSR1);  // no handler yet: it waits
+  catch_info(SIGUSR1);
+  block(SIGUSR1, SIG_UNBLOCK);
+  check_told("sender: handler set while it waited", SIGUSR1, before);
+
+  // Sent while the thread opens its mask: none is lost.
+  catch(SIGUSR1);
+  start(&t, toggling, &w);
+  int late = 0;
+  for (int round = 1; round <= kRounds; ++round) {
+    for (int i = 0; i < 5000 && atomic_load(&w.go) < round; ++i) usleep(100);
+    if (pthread_kill(t, SIGUSR1)) fail("pthread_kill to a toggling worker", round);
+    for (int i = 0; i < 100000 && atomic_load(&w.returned) < round; ++i) usleep(100);
+    if (atomic_load(&w.returned) < round) ++late;
+    atomic_store(&w.interrupted, round);
+  }
+  pthread_join(t, NULL);
+  if (late) fail("toggling: rounds that did not end", late);
+  if (atomic_load(&w.pending)) fail("toggling: signals lost as the mask opened", atomic_load(&w.pending));
 
   if (failures) return 1;
   puts("done");

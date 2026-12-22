@@ -89,6 +89,13 @@ struct ThreadHost {
   uint32_t qos_policy_state;
   int32_t nice_delta;
   int32_t nice_lock;
+  // __pthread_kill (guest_thread_kill): which of pending_sigs it left here itself, so that
+  // a handler is told this process as the sender; and the mask a sigsuspend or pselect of
+  // this thread waits with while it does (wait_masked), which is then the one that says
+  // whether the thread blocks a signal.
+  uint32_t sent_sigs;
+  uint32_t wait_sigmask;
+  int32_t wait_masked;
 };
 static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);
 static_assert(__builtin_offsetof(ThreadHost, host_tpidr) == 48);

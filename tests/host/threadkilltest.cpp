@@ -12,6 +12,7 @@
 
 using idroid::threadkill::Act;
 using idroid::threadkill::decide;
+using idroid::threadkill::discards_pending;
 using idroid::threadkill::Default;
 using idroid::threadkill::default_of;
 
@@ -36,9 +37,13 @@ int main() {
     check(default_of(dsig) == Default::kIgnore, "a signal ignored by default");
   for (int dsig : {17, 18, 21, 22}) check(default_of(dsig) == Default::kStop, "a signal that stops");
 
-  // Caught: to the thread, whatever it blocks (the host holds it back there).
-  for (bool blocked : {false, true})
-    check(decide(30, kCaught, true, blocked) == Act::kSend, "caught goes to the thread");
+  // Caught: to the thread that leaves it open. One the thread blocks stays pending with
+  // ikernel and not with the host, whose own default would be taken if the handler were
+  // gone by the time the mask opens (SIGIO ends a process there, and is ignored here).
+  for (int dsig : {6, 15, 23, 30, 31}) {
+    check(decide(dsig, kCaught, true, false) == Act::kSend, "caught and open goes to the thread");
+    check(decide(dsig, kCaught, true, true) == Act::kPend, "caught and blocked waits");
+  }
   // Ignored: dropped, whatever the signal's default and the thread's mask.
   for (int dsig : {15, 30, 23, 11})
     for (bool blocked : {false, true})
@@ -54,10 +59,13 @@ int main() {
     for (bool blocked : {false, true})
       check(decide(dsig, kDefault, true, blocked) != Act::kSend, "an uncaught end is not the host's");
   // A default of ignoring sends nothing, to any thread: the host would end the process
-  // on SIGIO.
+  // on SIGIO. It is forgotten at once even where the thread blocks it, so that a handler
+  // set afterwards does not see it; only SIGCONT is held like another signal.
   for (int dsig : {16, 19, 20, 23, 28, 29})
-    for (bool blocked : {false, true})
-      check(decide(dsig, kDefault, dsig != 29, blocked) == Act::kDrop, "a default of ignoring sends nothing");
+    check(decide(dsig, kDefault, dsig != 29, false) == Act::kDrop, "a default of ignoring sends nothing");
+  for (int dsig : {16, 20, 23, 28, 29})
+    check(decide(dsig, kDefault, dsig != 29, true) == Act::kDrop, "a default of ignoring is not held");
+  check(decide(19, kDefault, true, true) == Act::kPend, "a blocked SIGCONT is held");
   // A default of stopping is not sent.
   for (int dsig : {18, 21, 22})
     check(decide(dsig, kDefault, true, false) == Act::kLeft, "a stop is not sent");
@@ -74,6 +82,19 @@ int main() {
     check(decide(dsig, kDefault, false, false) == Act::kEnd, "an uncaught fault signal ends the process");
     check(decide(dsig, kDefault, false, true) == Act::kPend, "a blocked fault signal waits");
   }
+
+  // Setting an action that ignores forgets what is pending of the signal: SIG_IGN for any
+  // signal, and the default where that is to ignore. A handler, and a default that ends
+  // or stops, keep it.
+  for (int dsig = 1; dsig <= 31; ++dsig) {
+    check(discards_pending(dsig, kIgnored), "SIG_IGN forgets a pending signal");
+    check(!discards_pending(dsig, kCaught), "a handler keeps a pending signal");
+    check(discards_pending(dsig, kDefault) == (default_of(dsig) == Default::kIgnore),
+          "the default forgets a pending signal where it ignores");
+  }
+  check(discards_pending(23, kDefault), "SIG_DFL for SIGIO forgets a pending one");
+  check(!discards_pending(6, kDefault), "SIG_DFL for SIGABRT keeps a pending one");
+  check(!discards_pending(15, kDefault), "SIG_DFL for SIGTERM keeps a pending one");
 
   if (failures) {
     fprintf(stderr, "threadkilltest: %d failed\n", failures);

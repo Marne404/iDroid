@@ -6,19 +6,21 @@
 // ignored does to the process what the signal does by default. libc builds on it:
 // raise(sig) is pthread_kill(pthread_self(), sig), and abort() sends itself SIGABRT so.
 //
-// A caught signal goes to the thread's host thread, where ikernel's handler takes it as it
-// takes one from kill(): the host's mask for the thread mirrors the guest's. One nobody
-// catches stays with ikernel, which ends the process itself (the host's default would
-// end it without ikernel's leave, and without the log saying who asked): at once where
-// the thread leaves the signal open, and when the thread opens its mask otherwise.
+// Here a signal the thread blocks stays with ikernel, among the thread's pending signals,
+// and what is done about it is what holds when the thread opens its mask: a handler set
+// meanwhile takes it, an ignoring action set meanwhile discards it (discards_pending), and
+// otherwise its default is taken. The mask is the one the thread waits with while it is in
+// sigsuspend or pselect. A signal the thread leaves open is acted on at once: a caught one
+// goes to the thread's host thread, where ikernel's handler takes it as it takes one from
+// kill(); one that ends the process ends it from ikernel (the host's default would end it
+// without ikernel's leave, and without the log saying who asked).
 //
-// Not as in XNU: a signal whose default is to stop (SIGTSTP, SIGTTIN, SIGTTOU) and a
-// caught signal of a fault (SIGILL, SIGTRAP, SIGFPE, SIGBUS, SIGSEGV, SIGSYS, which are
-// ikernel's own on the host) are not sent; and a workqueue thread takes a signal like
+// Not as in XNU: a signal whose default is to stop (SIGTSTP, SIGTTIN, SIGTTOU), SIGEMT
+// and a caught signal of a fault (SIGILL, SIGTRAP, SIGFPE, SIGBUS, SIGSEGV, SIGSYS, which
+// are ikernel's own on the host) are not sent; and a workqueue thread takes a signal like
 // any other, where XNU answers ENOTSUP until the thread allows it. libc's raise() goes on
 // to kill(getpid()) after ENOTSUP, which ikernel does not deliver without a handler, so
-// that answer would lose the signal. And a thread asleep in sigsuspend with a mask that
-// opens a signal nobody catches is not woken for it: the signal waits until it wakes.
+// that answer would lose the signal.
 #pragma once
 #include <cstdint>
 
@@ -40,10 +42,10 @@ constexpr Default default_of(int dsig) {
 }
 
 enum class Act {
-  kDrop,     // nothing to do: ignored, or a default that is to ignore
-  kSend,     // caught: to the thread's host thread
-  kEnd,      // nobody catches it and the thread leaves it open: the process ends on it
-  kPend,     // nobody catches it and the thread blocks it: pending for the thread
+  kDrop,     // nothing to do: ignored, or open with a default of ignoring
+  kSend,     // caught and open: to the thread's host thread
+  kEnd,      // open, and nobody catches it: the process ends on it
+  kPend,     // blocked by the thread: pending for it
   kProcess,  // SIGKILL and SIGSTOP: nothing of a thread's, as kill() on the process
   kLeft,     // not sent (see above)
 };
@@ -54,16 +56,23 @@ enum class Act {
 constexpr Act decide(int dsig, uint64_t handler, bool deliverable, bool blocked) {
   if (dsig == 9 /*SIGKILL*/ || dsig == 17 /*SIGSTOP*/) return Act::kProcess;
   if (handler == 1) return Act::kDrop;
-  if (handler > 1) return deliverable ? Act::kSend : Act::kLeft;
+  if (handler > 1) return !deliverable ? Act::kLeft : blocked ? Act::kPend : Act::kSend;
   switch (default_of(dsig)) {
     case Default::kIgnore:
-      return Act::kDrop;
+      // Forgotten at once, blocked or not; only SIGCONT is held like another signal.
+      return blocked && dsig == 19 /*SIGCONT*/ ? Act::kPend : Act::kDrop;
     case Default::kStop:
       return Act::kLeft;
     case Default::kEnd:
       return blocked ? Act::kPend : Act::kEnd;
   }
   return Act::kLeft;
+}
+
+// Whether setting `handler` for dsig discards what is pending of it: an ignoring action
+// does, and so does the default where that is to ignore.
+constexpr bool discards_pending(int dsig, uint64_t handler) {
+  return handler == 1 || (handler == 0 && default_of(dsig) == Default::kIgnore);
 }
 
 }  // namespace idroid::threadkill
