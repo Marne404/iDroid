@@ -82,6 +82,7 @@ HOST_TESTS="
   codesigntest
   vmforktest
   knownfiletest
+  sigwaittest
   sysctltest
   framehinttest
   gpulocktest
@@ -254,6 +255,7 @@ if [ -x "$CXX" ]; then
   link_test sigpendingtest tests/host/sigpendingtest.cpp
   link_test codesigntest   tests/host/codesigntest.cpp
   link_test knownfiletest tests/host/knownfiletest.cpp
+  link_test sigwaittest    tests/host/sigwaittest.cpp
   link_test sysctltest     tests/host/sysctltest.cpp kernel/entry.S
   link_test framehinttest  tests/host/framehinttest.cpp -ldl
   link_test gpulocktest    tests/host/gpulocktest.cpp kernel/gpu.cpp
@@ -454,6 +456,10 @@ if [ "$TARGET" = local ] && [ ! -x build/host/knownfiletest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     tests/host/knownfiletest.cpp -o build/host/knownfiletest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/sigwaittest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    tests/host/sigwaittest.cpp -o build/host/sigwaittest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/sysctltest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \

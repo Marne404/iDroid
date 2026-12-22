@@ -57,6 +57,7 @@ EXPECTED_HOST_ORDER = [
     "codesigntest",
     "vmforktest",
     "knownfiletest",
+    "sigwaittest",
     "sysctltest",
     "framehinttest",
     "gpulocktest",

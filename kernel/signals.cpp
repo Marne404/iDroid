@@ -43,6 +43,7 @@
 #include "memobj.h"
 #include "proc.h"
 #include "shm.h"
+#include "sigwait.h"
 #include "sigpending.h"
 #include "threads.h"
 #include "trap.h"
@@ -2188,6 +2189,81 @@ int guest_sigsuspend(ThreadHost* th, uint32_t dmask) {
 
 int guest_masked_poll(ThreadHost* th, uint32_t dmask, pollfd* fds, nfds_t count, int timeout) {
   return masked_wait(th, dmask, fds, count, timeout);
+}
+
+// __sigwait(set, sig) and __sigwait_nocancel: the thread takes a pending signal of the set,
+// or sleeps until one comes, and is told its number. The rules and the wait itself are
+// kernel/sigwait.h's; here is what they need of ikernel. A Darwin errno, or 0.
+// (__sigwait first tests for a pthread cancellation, which ikernel does not keep: the two
+// are the same call for now.)
+int guest_sigwait(ThreadHost* th, uint64_t set_addr, uint64_t sig_addr) {
+  // XNU's order: no set at all is EINVAL, one that cannot be read EFAULT, and one that is
+  // empty once SIGKILL and SIGSTOP are out of it EINVAL again.
+  if (!set_addr) return d::EINVAL_;
+  uint32_t set = 0;
+  if (!trap::copy_in(&set, set_addr, sizeof set)) return d::EFAULT_;
+  set = sigwait::waited(set);
+  if (!set) return d::EINVAL_;
+
+  struct Env {
+    ThreadHost* th;
+    // A fault signal and the ones with no host number never wait with the host: nothing
+    // makes them pending, and a wait for them alone sleeps until it is interrupted.
+    int linux_of(int dsig) const {
+      return is_deliverable_darwin_sig(dsig) ? proc::darwin_signal_to_linux(dsig) : 0;
+    }
+    bool ignored(int dsig) const {
+      uint64_t handler;
+      {
+        SigActHold h;
+        handler = g_guest_actions[dsig].handler;
+      }
+      struct sigaction cur{};
+      const int lsig = linux_of(dsig);
+      const bool host_ignores =
+          handler == 0 && lsig > 0 && sigaction(lsig, nullptr, &cur) == 0 && cur.sa_handler == SIG_IGN;
+      return sigwait::ignores(dsig, handler, host_ignores);
+    }
+    // thread_terminate: the thread ends as the call returns (its signal is sent until it
+    // does, so one that comes between this look and the sleep is not the last). A signal of
+    // ikernel's own for anything else (a suspension, a dump) only has the wait look again:
+    // libc's sigwait() answers 0 for EINTR, so the guest must not see one without cause.
+    bool interrupted() const { return th && load(&th->terminating) != 0; }
+    // A SIGCHLD taken here never reaches ikernel's handler, which is what asks for the
+    // children of a process that does not wait for them to be collected.
+    void dequeued(int dsig) const {
+      if (dsig == 20 /*SIGCHLD*/ && g_sigchld_autoreap.load(std::memory_order_acquire))
+        proc::reap_auto_reaped_children();
+    }
+  } env{th};
+
+  // Blocked on the host before the look for what is pending, as masked_wait does and for
+  // the same reason; and all of them, not the set alone, because XNU blocks every signal
+  // outside the set while the thread waits (see sigwait::take). The guest's own mask stays
+  // as it is: nothing reads it while the thread is in this call. A signal the handler of a
+  // thread of ikernel's own puts into the process-wide set wakes nobody; no such thread
+  // has a guest signal open.
+  sigset_t all_deliv, saved_lmask;
+  sigemptyset(&all_deliv);
+  for (int dsig : kDeliverableDarwinSigs) {
+    int lsig = proc::darwin_signal_to_linux(dsig);
+    if (lsig > 0) sigaddset(&all_deliv, lsig);
+  }
+  pthread_sigmask(SIG_BLOCK, &all_deliv, &saved_lmask);
+  int dsig;
+  {
+    threads::BlockingGuard bg;
+    dsig = sigwait::take(set, th ? &th->pending_sigs : nullptr, &g_pending_guest_sigs, env);
+  }
+  // What came meanwhile and is open in the thread's own mask is delivered from here on:
+  // to ikernel's handler now, and to the guest's as the call returns.
+  pthread_sigmask(SIG_SETMASK, &saved_lmask, nullptr);
+  if (dsig < 0) return d::err(-dsig);
+  if (dsig == 0) return d::EINTR_;
+  // The signal is taken by now, as in XNU: a number that cannot be written is EFAULT with
+  // the signal gone.
+  if (sig_addr && !trap::copy_out(sig_addr, &dsig, sizeof dsig)) return d::EFAULT_;
+  return 0;
 }
 
 int guest_sigaltstack(ThreadHost* th, uint64_t nss_addr, uint64_t oss_addr) {
