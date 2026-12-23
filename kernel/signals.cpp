@@ -2055,6 +2055,18 @@ int guest_sigaction(int dsig, uint64_t nsa_addr, uint64_t osa_addr) {
         if (lsig > 0) {
           struct sigaction sa{};
           sigemptyset(&sa.sa_mask);
+          // XNU forgets a signal the process ignores as it is sent. The host keeps one a
+          // thread blocks whatever the action is, so where the action stops ignoring the
+          // signal the host is made to forget what it kept, before sigwait or a handler
+          // could take it: an action that ignores, set anew, drops what is pending of the
+          // signal for every thread. (For SIGCHLD that is the default, the host must
+          // never have SIG_IGN for it, see below.)
+          if (sigwait::ignores(dsig, old_act.handler, false) && !sigwait::ignores(dsig, new_act.handler, false)) {
+            sa.sa_handler = dsig == 20 /*SIGCHLD*/ ? SIG_DFL : SIG_IGN;
+            sigaction(lsig, &sa, nullptr);
+            sa = {};
+            sigemptyset(&sa.sa_mask);
+          }
           if (dsig == 20 /*SIGCHLD*/) {
             bool autoreap = (new_act.handler == 1) || ((new_act.flags & kDarwinSaNocldwait) != 0);
             bool caught = (new_act.handler > 1 && new_act.tramp && vm::in_guest(new_act.tramp));

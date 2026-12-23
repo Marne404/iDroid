@@ -196,6 +196,10 @@ int main(void) {
   // The last resort: ends the test if it is still running after a minute.
   const pid_t self = getpid();
   pid_t watchdog = fork();
+  if (watchdog < 0) {
+    fail("fork for the watchdog", errno);
+    return 1;
+  }
   if (watchdog == 0) {
     for (int i = 0; i < 600; ++i) {
       usleep(100 * 1000);
@@ -423,6 +427,27 @@ int main(void) {
     if (sig != SIGUSR1) fail("ignored signal: not taken, the wait goes on", sig);
     if (ms < 400) fail("ignored signal: it does not end the wait", ms);
     if (is_pending(SIGUSR2)) fail("ignored signal: not pending afterwards", 0);
+  }
+
+  // Forgotten as it is sent, not when a wait comes upon it: a signal sent while the process
+  // ignored it is not there for a wait once the action has changed, and no handler runs
+  // for it.
+  fresh();
+  {
+    signal(SIGUSR1, SIG_IGN);
+    struct Send early = {.first = SIGUSR1};
+    reap(send_from_child(&early), "the child that sent a signal while it was ignored ends well");
+    catch(SIGUSR1);
+    if (is_pending(SIGUSR1)) fail("ignored, then caught: the earlier signal is not pending", 0);
+    struct Send s = {.delay_ms = 300, .first = SIGUSR2};
+    long t0 = now_ms();
+    pid_t child = send_from_child(&s);
+    int sig = wait_for(set_of(SIGUSR1, SIGUSR2, 0), "ignored, then caught: sigwait returns");
+    long ms = now_ms() - t0;
+    reap(child, "the child that sent the later signal ends well");
+    if (sig != SIGUSR2) fail("ignored, then caught: the wait takes the later signal", sig);
+    if (ms < 250) fail("ignored, then caught: the wait slept until the later one came", ms);
+    if (atomic_load(&handled[SIGUSR1])) fail("ignored, then caught: no handler ran for the earlier one", 0);
   }
 
   fresh();
