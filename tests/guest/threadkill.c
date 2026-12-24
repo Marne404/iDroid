@@ -11,7 +11,9 @@
 // it, and the mask a pselect waits with is the one that counts while it waits. A handler
 // is told this process as the sender of a signal that was open when it was sent, and no
 // sender of one that waited. A thread that makes no call takes its signal all the same:
-// when it is resumed if it was suspended, and as the call it was sent in comes back.
+// when it is resumed if it was suspended, and as the call it was sent in comes back. A
+// handler runs under the mask of the wait its signal ended, and a call that a handler
+// interrupted on its way in is made as it was begun.
 #include <errno.h>
 #include <mach/mach.h>
 #include <pthread.h>
@@ -403,6 +405,18 @@ static void caught_abort_to_default(void) {
   block(SIGABRT, SIG_UNBLOCK);
   _exit(5);
 }
+// pselect by the instruction itself, as trapped_getppid.
+static long trapped_pselect(const struct timespec* limit, const sigset_t* mask) {
+  register long number __asm__("x16") = SYS_pselect;
+  register long x0 __asm__("x0") = 0;
+  register long x1 __asm__("x1") = 0;
+  register long x2 __asm__("x2") = 0;
+  register long x3 __asm__("x3") = 0;
+  register long x4 __asm__("x4") = (long)limit;
+  register long x5 __asm__("x5") = (long)mask;
+  __asm__ volatile("svc #0x80" : "+r"(x0), "+r"(x1) : "r"(number), "r"(x2), "r"(x3), "r"(x4), "r"(x5) : "cc", "memory");
+  return x0;
+}
 // In pselect with `arg`'s mask for three seconds at most.
 static void* selecting(void* arg) {
   struct Worker* w = arg;
@@ -412,7 +426,8 @@ static void* selecting(void* arg) {
   if (w->pipe[0]) sigaddset(&mask, SIGTERM);  // pipe[0] says which mask here
   else block(SIGTERM, SIG_BLOCK);
   atomic_store(&w->ready, 1);
-  pselect(0, NULL, NULL, NULL, &limit, &mask);
+  if (w->pipe[0] == 2) trapped_pselect(&limit, &mask);
+  else pselect(0, NULL, NULL, NULL, &limit, &mask);
   atomic_store(&w->returned, 1);
   return NULL;
 }
@@ -423,18 +438,72 @@ static void start_selecting(pthread_t* t, struct Worker* w, int block_in_wait) {
   for (int i = 0; i < 5000 && !atomic_load(&w->ready); ++i) usleep(1000);
   usleep(200000);  // from `ready` into pselect
 }
+// The handler of the signal that ends such a pselect: notes that it runs ('u'), that it
+// runs with SIGTERM blocked ('m': the mask of the wait it ended, not the worker's own),
+// and that it is done ('e'), which it is once the main thread says so.
+static atomic_int wait_ended, handler_may_end;
+static void on_wait_ended(int sig) {
+  sigset_t now;
+  (void)sig;
+  note('u');
+  sigemptyset(&now);
+  pthread_sigmask(SIG_BLOCK, NULL, &now);
+  if (sigismember(&now, SIGTERM)) note('m');
+  atomic_store(&wait_ended, 1);
+  for (int i = 0; i < 2000 && !atomic_load(&handler_may_end); ++i) usleep(1000);
+  note('e');
+}
+static void catch_wait_ended(int may_end) {
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_handler = on_wait_ended;
+  sigaction(SIGUSR1, &sa, NULL);
+  atomic_store(&handler_may_end, may_end);
+}
 // A worker that leaves SIGTERM open, in a pselect whose mask blocks it: the signal waits
-// for the pselect to end (pthread_kill comes back, noted), and the process ends on it once
-// a caught signal has ended the wait and the worker's own mask is back.
-static void term_blocked_by_pselect(void) {
+// for the pselect to end (pthread_kill comes back, noted), and for the handler of the
+// caught signal that ends the wait, which runs under the wait's mask. The process ends on
+// it once that handler is done and the worker's own mask is back (XNU: sigsuspend and
+// pselect leave their mask in force for postsig, which hands sigreturn the old one).
+static void term_blocked_by(int how) {
   struct Worker w;
   pthread_t t;
-  catch(SIGUSR1);
-  start_selecting(&t, &w, 1);
+  catch_wait_ended(1);
+  start_selecting(&t, &w, how);
   pthread_kill(t, SIGTERM);
   note('k');
   if (atomic_load(&w.returned)) note('r');  // the wait was over before the signal: no test
   pthread_kill(t, SIGUSR1);
+  usleep(2000000);
+}
+static void term_blocked_by_pselect(void) { term_blocked_by(1); }
+static void term_blocked_by_trapped_pselect(void) { term_blocked_by(2); }
+// The same with the SIGTERM sent while that handler runs: it waits for the handler too.
+static void term_blocked_for_handler(void) {
+  struct Worker w;
+  pthread_t t;
+  catch_wait_ended(0);
+  start_selecting(&t, &w, 1);
+  pthread_kill(t, SIGUSR1);
+  for (int i = 0; i < 2000 && !atomic_load(&wait_ended); ++i) usleep(1000);
+  if (!atomic_load(&wait_ended)) _exit(10);
+  pthread_kill(t, SIGTERM);
+  note('k');
+  atomic_store(&handler_may_end, 1);
+  usleep(2000000);
+}
+// And with the SIGTERM sent right behind the signal that ends the wait, at eight distances:
+// whether it comes while the worker still waits, on its way out of the wait, or in the
+// handler, it is held back until the handler is done.
+static int term_distance;
+static void term_as_wait_ends(void) {
+  struct Worker w;
+  pthread_t t;
+  catch_wait_ended(1);
+  start_selecting(&t, &w, 1);
+  pthread_kill(t, SIGUSR1);
+  for (volatile int i = 0; i < term_distance * 2500; ++i) {}
+  pthread_kill(t, SIGTERM);
   usleep(2000000);
 }
 // The other way round: the worker blocks SIGTERM, and its pselect waits with it open.
@@ -612,6 +681,85 @@ static void sent_as_pselect_begins(void) {
   _exit(atomic_load(&w.interrupted) ? 10 : atomic_load(&w.pending) ? 11 : 0);
 }
 
+// A worker makes one call after another while it is sent a signal whose handler makes a
+// different one. Where the handler finds the worker on its way into its call (ikernel has
+// it go through code of its own there), the call the worker makes afterwards is still its
+// own: it answers with the parent's pid every time. 20000 signals, of which a few find it
+// there.
+enum { kCallers = 20000 };
+static void on_calling(int sig) {
+  (void)sig;
+  if (getuid() == (uid_t)-1) _exit(7);
+  atomic_fetch_add(&runs, 1);
+}
+static void* calling(void* arg) {
+  struct Worker* w = arg;
+  const pid_t parent = getppid();
+  atomic_store(&w->ready, 1);
+  while (!atomic_load(&w->go)) {
+    if (getppid() != parent) atomic_fetch_add(&w->interrupted, 1);
+  }
+  return NULL;
+}
+static void handler_calls_in_call(void) {
+  struct Worker w;
+  pthread_t t;
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_handler = on_calling;
+  sigaction(SIGUSR1, &sa, NULL);
+  atomic_store(&runs, 0);
+  start(&t, calling, &w);
+  for (int i = 0; i < kCallers; ++i) {
+    const int before = atomic_load(&runs);
+    if (pthread_kill(t, SIGUSR1)) _exit(9);
+    for (long n = 0; n < 2000000000 && atomic_load(&runs) == before; ++n) {}
+    if (atomic_load(&runs) == before) _exit(11);
+  }
+  atomic_store(&w.go, 1);
+  pthread_join(t, NULL);
+  _exit(atomic_load(&w.interrupted) ? 10 : 0);
+}
+
+// A handler for one run that sets itself again, on a worker in its own code, and two
+// signals sent one right behind the other, 20000 times at changing distances. As the
+// first is taken the action is the default and the signal blocked for its handler, both
+// at once (XNU's postsig), so the second waits for the handler, which has set itself
+// again by then. It never meets the default with the signal open, which would end the
+// process.
+enum { kPairs = 20000 };
+static void on_rearming(int sig) {
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_handler = on_rearming;
+  sa.sa_flags = SA_RESETHAND;
+  sigaction(sig, &sa, NULL);
+  atomic_fetch_add(&runs, 1);
+}
+static void second_signal_meets_one_shot(void) {
+  struct Worker w;
+  pthread_t t;
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_handler = on_rearming;
+  sa.sa_flags = SA_RESETHAND;
+  sigaction(SIGUSR2, &sa, NULL);
+  atomic_store(&runs, 0);
+  start(&t, spinning, &w);
+  for (int round = 0; round < kPairs; ++round) {
+    const int before = atomic_load(&runs);
+    if (pthread_kill(t, SIGUSR2)) _exit(9);
+    for (volatile int i = 0; i < (round % 500) * 20; ++i) {}
+    if (pthread_kill(t, SIGUSR2)) _exit(9);
+    for (long n = 0; n < 2000000000 && atomic_load(&runs) == before; ++n) {}
+    if (atomic_load(&runs) == before) _exit(11);
+  }
+  usleep(50000);  // (the last round's second handler)
+  atomic_store(&w.go, 1);
+  pthread_join(t, NULL);
+  _exit(0);
+}
+
 // Who a handler is told sent the signal.
 static atomic_int told_signo, told_code, told_pid;
 static void on_info(int sig, siginfo_t* si, void* uc) {
@@ -774,11 +922,27 @@ int main(void) {
   status = child_status(one_shot_for_two);
   if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGUSR2) fail("a one-shot handler's second signal ends the process", status);
   if (strcmp(notes, "h")) fail("a one-shot handler runs once for two workers", notes[0] * 256 + notes[1]);
+  status = child_status(handler_calls_in_call);
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) fail("a call that a handler's own calls interrupted is made as it was begun", status);
+  status = child_status(second_signal_meets_one_shot);
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) fail("a second signal waits for a one-shot handler that is being entered", status);
 
   // The mask a pselect waits with.
   status = child_status(term_blocked_by_pselect);
   if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGTERM) fail("pselect: the process ends once the wait is over", status);
-  if (strcmp(notes, "k")) fail("pselect: a signal its mask blocks waits", notes[0] * 256 + notes[1]);
+  if (notes[0] != 'k') fail("pselect: a signal its mask blocks waits", notes[0] * 256 + notes[1]);
+  if (strcmp(notes, "kume")) fail("pselect: the handler that ends it runs first, under its mask", notes[1] * 256 + notes[2]);
+  status = child_status(term_blocked_by_trapped_pselect);
+  if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGTERM || strcmp(notes, "kume"))
+    fail("pselect by the trap: the handler that ends it runs first, under its mask", notes[1] * 256 + notes[2]);
+  status = child_status(term_blocked_for_handler);
+  if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGTERM || strcmp(notes, "umke"))
+    fail("pselect: its mask holds for the handler that ended it", notes[0] * 256 + notes[1]);
+  for (term_distance = 0; term_distance < 8; ++term_distance) {
+    status = child_status(term_as_wait_ends);
+    if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGTERM || strcmp(notes, "ume"))
+      fail("pselect: a signal sent as it ends waits for the handler", term_distance * 65536 + notes[0] * 256 + notes[1]);
+  }
   status = child_status(term_opened_by_pselect);
   if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGTERM) fail("pselect: a signal its mask opens ends the process", status);
   status = child_status(sent_as_pselect_begins);

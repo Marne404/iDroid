@@ -99,7 +99,8 @@ struct ThreadHost {
   // __pthread_kill (guest_thread_kill): which of pending_sigs it left here itself, which no
   // host signal carried and of which a handler is told no sender; and the mask a sigsuspend
   // or pselect of this thread waits with while it does (wait_masked), which is then the one
-  // that says whether the thread blocks a signal.
+  // that says whether the thread blocks a signal. It stays that past a wait a signal ended,
+  // until the thread has its handler's mask or its own again as it leaves the call.
   uint32_t sent_sigs;
   uint32_t wait_sigmask;
   int32_t wait_masked;

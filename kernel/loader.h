@@ -5,6 +5,8 @@
 #pragma once
 #include <cstdint>
 
+#include "fastsvc.h"
+
 namespace idroid::loader {
 
 struct SharedCache {
@@ -38,6 +40,11 @@ void map_shared_cache(const char* guest_dir);
 // remaps the writable subcache data segments; otherwise performs a full vm::reset +
 // map_shared_cache.
 void reset_and_map_shared_cache(const char* guest_dir);
+// A thread whose registers are `regs`, with `saved` in its block, that stands in one of the
+// trampolines a rewritten `svc #0x80` branches to is set back to that `svc`, as if it had
+// not begun the call (kernel/fastsvc.h). For a signal whose handler is about to run on the
+// thread. False, with nothing changed, where the thread is in no trampoline.
+bool leave_svc_trampoline(const fastsvc::Saved& saved, fastsvc::Regs* regs);
 // A PACGA in the shared cache's code that trapped (a host without FEAT_PAuth, which
 // ikernel then emulates): rewrites it to a branch into a stub that computes the same code
 // without a signal (kernel/pacga.h). Called from the SIGILL handler; does nothing where no

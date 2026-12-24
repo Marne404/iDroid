@@ -514,23 +514,67 @@ bool read_guest(uint64_t addr, void* out, size_t n) {
 
 }  // namespace
 
-bool deliver_guest_signal_frame(ThreadHost* th, ucontext_t* uc, int dsig, const GuestSigAction& act,
-                                const siginfo_t* lsi, int32_t sender_pid, uint32_t saved_dmask,
-                                bool from_host_signal) {
+// Where the frame of a handler goes, and its two masks: `saved` is the one the handler's
+// sigreturn puts back, `mask` the one the thread blocks while the handler runs.
+struct HandlerEntry {
+  uint64_t frame_sp;
+  bool use_alt;
+  uint32_t saved, mask;
+};
+
+// th is about to run act's handler for dsig: its mask becomes the handler's here. Under
+// SigPostHold, in one piece with the signal being taken and with the default put back for
+// a handler of one run (SA_RESETHAND), as XNU's postsig does all three: a __pthread_kill
+// that comes in between (guest_thread_kill) sees either the action and the mask from
+// before, or the default together with the mask that holds the signal back while its
+// handler runs, and never the default with the signal still open, which would end the
+// process. `blocked` is what the thread blocks where the signal was taken (the mask of
+// the wait it ended, where it ended one: that wait's mask is over with this) and `saved`
+// what the handler returns to. False, and nothing changed, where act is no handler. A
+// stack with no room for the frame ends the process, but not here, under the locks:
+// frame_sp is 0 then, for deliver_guest_signal_frame.
+bool enter_handler(ThreadHost* th, const ucontext_t* uc, int dsig, const GuestSigAction& act,
+                   uint32_t blocked, uint32_t saved, HandlerEntry* in) {
   if (act.handler <= 1 || !act.tramp || !vm::in_guest(act.tramp)) return false;
-  auto& m = uc->uc_mcontext;
+  const auto& m = uc->uc_mcontext;
   uint64_t frame_sp = 0;
   bool use_alt = false;
-  if ((act.flags & kDarwinSaOnstack) && th && !(th->altstack_flags & kDarwinSsDisable) &&
+  if ((act.flags & kDarwinSaOnstack) && !(th->altstack_flags & kDarwinSsDisable) &&
       !th->on_altstack && th->altstack_sp && th->altstack_size >= sizeof(DarwinSigFrame) + 128) {
-    if (th->altstack_sp > UINT64_MAX - th->altstack_size) trap::guest_crashed(SIGILL);
-    frame_sp = (th->altstack_sp + th->altstack_size - sizeof(DarwinSigFrame)) & ~15ull;
+    if (th->altstack_sp <= UINT64_MAX - th->altstack_size)
+      frame_sp = (th->altstack_sp + th->altstack_size - sizeof(DarwinSigFrame)) & ~15ull;
     use_alt = true;
-  } else {
-    if (m.sp < sizeof(DarwinSigFrame) + 128) trap::guest_crashed(SIGILL);
+  } else if (m.sp >= sizeof(DarwinSigFrame) + 128) {
     frame_sp = (m.sp - 128 - sizeof(DarwinSigFrame)) & ~15ull;
   }
-  if (!vm::range_in_guest(frame_sp, sizeof(DarwinSigFrame))) trap::guest_crashed(SIGILL);
+  if (!vm::range_in_guest(frame_sp, sizeof(DarwinSigFrame))) frame_sp = 0;
+  *in = {frame_sp, use_alt, saved,
+         threadkill::handler_mask(blocked, act.mask, (act.flags & kDarwinSaNodefer) != 0, dsig)};
+  th->guest_sigmask = in->mask;
+  th->wait_masked = 0;
+  return true;
+}
+
+// The frame of the handler enter_handler has made room for, and the thread's registers
+// set to run it. Where there is no room, or the frame cannot be written, the process ends
+// on SIGILL, as XNU ends one whose signal stack is bad.
+void deliver_guest_signal_frame(ThreadHost* th, ucontext_t* uc, int dsig, const GuestSigAction& act,
+                                const siginfo_t* lsi, int32_t sender_pid, const HandlerEntry& in,
+                                bool from_host_signal) {
+  if (!in.frame_sp) trap::guest_crashed(SIGILL);
+  auto& m = uc->uc_mcontext;
+  const uint64_t frame_sp = in.frame_sp;
+  {
+    // A thread on its way into a call, in the trampoline of a rewritten svc, is first put
+    // back in front of the call: its handler makes calls through the same words of the
+    // thread's block that the trampoline has begun to fill (kernel/fastsvc.h).
+    fastsvc::Regs regs{m.pc, m.regs[15], m.regs[16]};
+    if (loader::leave_svc_trampoline({th->tmp_x15, th->tmp_x16, th->fast_uc.uc_mcontext.pc}, &regs)) {
+      m.pc = regs.pc;
+      m.regs[15] = regs.x15;
+      m.regs[16] = regs.x16;
+    }
+  }
 
   DarwinSigFrame frame{};
   frame.si.signo = dsig;
@@ -548,15 +592,11 @@ bool deliver_guest_signal_frame(ThreadHost* th, ucontext_t* uc, int dsig, const 
     frame.si.uid = lsi->si_uid;
     frame.si.status = lsi->si_status;
   }
-  frame.uc.uc_onstack = (th && th->on_altstack) ? 1 : 0;
-  frame.uc.uc_sigmask = saved_dmask;
-  if (th) {
-    frame.uc.uc_stack.ss_sp = th->altstack_sp;
-    frame.uc.uc_stack.ss_size = th->altstack_size;
-    frame.uc.uc_stack.ss_flags = th->altstack_flags | (th->on_altstack ? kDarwinSsOnstack : 0);
-  } else {
-    frame.uc.uc_stack.ss_flags = kDarwinSsDisable;
-  }
+  frame.uc.uc_onstack = th->on_altstack ? 1 : 0;
+  frame.uc.uc_sigmask = in.saved;
+  frame.uc.uc_stack.ss_sp = th->altstack_sp;
+  frame.uc.uc_stack.ss_size = th->altstack_size;
+  frame.uc.uc_stack.ss_flags = th->altstack_flags | (th->on_altstack ? kDarwinSsOnstack : 0);
   frame.uc.uc_mcsize = sizeof(DarwinMContext64);
   frame.uc.uc_mcontext = frame_sp + offsetof(DarwinSigFrame, mc);
 
@@ -567,7 +607,7 @@ bool deliver_guest_signal_frame(ThreadHost* th, ucontext_t* uc, int dsig, const 
   frame.mc.ss.pc = m.pc;
   frame.mc.ss.cpsr = static_cast<uint32_t>(m.pstate & 0xffffffffull);
 
-  if (th && uc == &th->fast_uc) {
+  if (uc == &th->fast_uc) {
     memcpy(frame.mc.ns.v, th->fast_q, sizeof frame.mc.ns.v);
     uint64_t fpsr = 0, fpcr = 0;
     asm volatile("mrs %0, fpsr" : "=r"(fpsr));
@@ -582,17 +622,11 @@ bool deliver_guest_signal_frame(ThreadHost* th, ucontext_t* uc, int dsig, const 
 
   if (!trap::copy_out(frame_sp, &frame, sizeof frame)) trap::guest_crashed(SIGILL);
 
-  uint32_t new_dmask = saved_dmask | act.mask;
-  if (!(act.flags & kDarwinSaNodefer)) new_dmask |= 1u << (dsig - 1);
-  new_dmask &= ~kUncatchableDarwinMask;
-  if (th) {
-    th->guest_sigmask = new_dmask;
-    if (use_alt) th->on_altstack = 1;
-  }
+  if (in.use_alt) th->on_altstack = 1;
   if (from_host_signal) {
-    apply_darwin_mask_to_sigset(new_dmask, &uc->uc_sigmask);
+    apply_darwin_mask_to_sigset(in.mask, &uc->uc_sigmask);
   } else {
-    sync_host_sigmask(new_dmask);
+    sync_host_sigmask(in.mask);
   }
 
   const uint64_t orig_pc = m.pc;
@@ -606,7 +640,6 @@ bool deliver_guest_signal_frame(ThreadHost* th, ucontext_t* uc, int dsig, const 
   m.sp = frame_sp;
   m.pc = act.tramp;
   m.pstate &= ~0xf0000000ull;
-  return true;
 }
 
 // A fault of guest code that the program catches (a JVM's implicit null checks, safepoint
@@ -635,14 +668,17 @@ bool deliver_guest_fault(int sig, siginfo_t* si, ucontext_t* uc) {
   if (!th) th = g_tls_th;
   if (!th || (th->guest_sigmask & (1u << (dsig - 1)))) return false;
   GuestSigAction act{};
+  HandlerEntry in{};
   {
+    // (The fault is of the thread's own code, which holds no lock of ikernel's.)
+    SigPostHold post;
     SigActHold h;
     act = g_guest_actions[dsig];
     if (act.handler > 1 && (act.flags & kDarwinSaResethand)) g_guest_actions[dsig] = {};
+    if (!enter_handler(th, uc, dsig, act, th->guest_sigmask, th->guest_sigmask, &in)) return false;
   }
-  if (act.handler <= 1 || !act.tramp) return false;
-  return deliver_guest_signal_frame(th, uc, dsig, act, si, sent ? translate_sender_pid(si) : 0,
-                                   th->guest_sigmask, true);
+  deliver_guest_signal_frame(th, uc, dsig, act, si, sent ? translate_sender_pid(si) : 0, in, true);
+  return true;
 }
 
 // The process ends on dsig, which nobody catches, from the thread that finds it so: with
@@ -662,6 +698,15 @@ bool deliver_guest_fault(int sig, siginfo_t* si, ucontext_t* uc) {
   trap::guest_crashed(lsig);
 }
 
+// A sigsuspend or pselect that a signal ended is over, and no handler runs for it: the
+// thread's own mask is the one that counts again (masked_wait, which left its mask in
+// force for the handler that did not come).
+static void leave_wait_mask(ThreadHost* th) {
+  th->has_sigsuspend_restore = 0;
+  SigPostHold h;
+  th->wait_masked = 0;
+}
+
 __attribute__((noinline)) void deliver_pending_guest_signal(ThreadHost* th, ucontext_t* uc) {
   if (__atomic_exchange_n(&g_need_reap_children, 0, __ATOMIC_ACQ_REL) ||
       (g_sigchld_autoreap.load(std::memory_order_acquire) &&
@@ -678,22 +723,20 @@ __attribute__((noinline)) void deliver_pending_guest_signal(ThreadHost* th, ucon
   uint32_t th_pend = __atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE);
   uint32_t gl_pend = __atomic_load_n(&g_pending_guest_sigs, __ATOMIC_ACQUIRE);
   uint32_t avail = (th_pend | gl_pend) & ~check_mask;
-  if (!avail) {
-    if (from_sigsuspend) th->has_sigsuspend_restore = 0;
-    return;
-  }
+  if (!avail && !from_sigsuspend) return;
 
   for (int dsig = 1; dsig <= 31; ++dsig) {
     uint32_t bit = 1u << (dsig - 1);
     if (!(avail & bit)) continue;
-    bool claimed = false, own = false, told = false;
+    bool claimed = false, own = false, told = false, entered = false;
     GuestSigAction act{};
+    HandlerEntry in{};
     {
       // Taken and the action read in one piece against guest_sigaction, which forgets a
       // pending signal under this lock when it sets an action that ignores: the signal is
       // either gone by then, or goes with the action that held when it was taken. And
       // against guest_thread_kill, which leaves a signal and what it notes of it in one
-      // piece under the first lock.
+      // piece under the first lock, and reads the mask enter_handler sets under it.
       SigPostHold post;
       SigActHold h;
       if (th_pend & bit) {
@@ -718,6 +761,11 @@ __attribute__((noinline)) void deliver_pending_guest_signal(ThreadHost* th, ucon
         int lsig = proc::darwin_signal_to_linux(dsig);
         if (lsig > 0 && is_deliverable_darwin_sig(dsig)) signal(lsig, host_default_action(dsig));
       }
+      // The handler of a signal that ended a wait runs under the wait's mask and returns
+      // to the one from before it, as XNU's does (sigsuspend leaves its mask in force and
+      // the old one for postsig to hand to sigreturn): what the wait held back stays held
+      // back until the handler is done.
+      entered = enter_handler(th, uc, dsig, act, check_mask, restore_mask, &in);
     }
     if (own && act.handler == 0 && threadkill::default_of(dsig) == threadkill::Default::kEnd) {
       // __pthread_kill's, now open, and nobody catches it (it was sent to a thread that
@@ -731,7 +779,7 @@ __attribute__((noinline)) void deliver_pending_guest_signal(ThreadHost* th, ucon
     siginfo_t si_copy = g_pending_siginfo[dsig];
     int32_t sender_pid = g_pending_sender_pid[dsig];
     if (own) sent_siginfo(dsig, told, &si_copy, &sender_pid);
-    if (act.handler > 1 && act.tramp) {
+    if (entered) {
       th->has_sigsuspend_restore = 0;
       if (can_restart && (act.flags & kDarwinSaRestart)) {
         uc->uc_mcontext.pc = th->restart_pc;
@@ -739,10 +787,17 @@ __attribute__((noinline)) void deliver_pending_guest_signal(ThreadHost* th, ucon
         uc->uc_mcontext.regs[16] = th->restart_x16;
         uc->uc_mcontext.pstate = th->restart_pstate;
       }
-      if (deliver_guest_signal_frame(th, uc, dsig, act, &si_copy, sender_pid, restore_mask, false)) return;
+      deliver_guest_signal_frame(th, uc, dsig, act, &si_copy, sender_pid, in, false);
+      return;
     }
   }
-  if (from_sigsuspend) th->has_sigsuspend_restore = 0;
+  if (from_sigsuspend) {
+    // Nothing the wait's mask left open has a handler to run (any more). Under the
+    // thread's own mask, which is back now, what the wait held back is open again: that
+    // is looked for as after any other call.
+    leave_wait_mask(th);
+    deliver_pending_guest_signal(th, uc);
+  }
 }
 
 // The system call a thread is in: entered, and left (where it stops if suspended meanwhile).
@@ -2020,9 +2075,11 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     // may never make a call. Any other without a handler stays for the thread's next call.
     // (A second wake-up waits until this handler is left: no SA_NODEFER.)
     GuestSigAction act{};
+    HandlerEntry in{};
     siginfo_t info{};
     int32_t sender_pid = 0;
     int taken = 0, ends = 0;
+    bool entered = false;
     {
       SigPostHold post;
       SigActHold h;
@@ -2058,10 +2115,11 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
           const int lsig = proc::darwin_signal_to_linux(dsig);
           if (lsig > 0 && is_deliverable_darwin_sig(dsig)) signal(lsig, host_default_action(dsig));
         }
+        entered = enter_handler(th, uc, dsig, act, th->guest_sigmask, th->guest_sigmask, &in);
       }
     }
     if (ends) end_on_guest_signal(uc, ends, proc::darwin_signal_to_linux(ends));
-    if (taken) deliver_guest_signal_frame(th, uc, taken, act, &info, sender_pid, th->guest_sigmask, true);
+    if (entered) deliver_guest_signal_frame(th, uc, taken, act, &info, sender_pid, in, true);
     return;
   }
   if (int dsig = deliverable_linux_to_darwin(sig)) {
@@ -2073,22 +2131,31 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     }
     ThreadHost* th = current_thread();
     if (!th) th = g_tls_th;
-    if (vm::in_guest(pc) && th && g_sigact_lock.exchange(1, std::memory_order_acquire) == 0) {
-      GuestSigAction act = g_guest_actions[dsig];
-      if (act.handler > 1 && (act.flags & kDarwinSaResethand)) {
-        g_guest_actions[dsig] = {};
-        if (dsig == 20) {
-          g_sigchld_autoreap.store(false, std::memory_order_release);
-          g_sigchld_caught.store(false, std::memory_order_release);
+    if (vm::in_guest(pc) && th) {
+      // In the thread's own code, which holds no lock of ikernel's: the handler's mask is
+      // set under the lock __pthread_kill reads it under, with the action (enter_handler).
+      GuestSigAction act{};
+      HandlerEntry in{};
+      bool looked = false, entered = false;
+      {
+        SigPostHold post;
+        if (g_sigact_lock.exchange(1, std::memory_order_acquire) == 0) {
+          looked = true;
+          act = g_guest_actions[dsig];
+          if (act.handler > 1 && (act.flags & kDarwinSaResethand)) {
+            g_guest_actions[dsig] = {};
+            if (dsig == 20) {
+              g_sigchld_autoreap.store(false, std::memory_order_release);
+              g_sigchld_caught.store(false, std::memory_order_release);
+            }
+            signal(sig, host_default_action(dsig));
+          }
+          entered = enter_handler(th, uc, dsig, act, th->guest_sigmask, th->guest_sigmask, &in);
+          g_sigact_lock.store(0, std::memory_order_release);
         }
-        signal(sig, host_default_action(dsig));
       }
-      g_sigact_lock.store(0, std::memory_order_release);
-      if (act.handler > 1 && act.tramp) {
-        uint32_t saved_mask = th->guest_sigmask;
-        if (deliver_guest_signal_frame(th, uc, dsig, act, si, sender_pid, saved_mask, true)) return;
-      }
-      return;
+      if (entered) deliver_guest_signal_frame(th, uc, dsig, act, si, sender_pid, in, true);
+      if (looked) return;
     }
     shm::t_signals.fetch_add(1, std::memory_order_relaxed);  // in the kernel: ends a watch (shm::spin_for_change) as it would a futex wait
     if (dsig == 20 && g_sigchld_autoreap.load(std::memory_order_acquire) &&
@@ -2181,6 +2248,11 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
       trap::dispatch(uc);
       if (th) {
         call_leave(th, uc);
+        // What is pending and open after that under the mask the thread goes back with
+        // (a handler's, where call_leave made a frame for one) gets its frame on top, as
+        // on the way back from a call that came by a branch (entry.S's last look).
+        while (__builtin_expect(__atomic_load_n(&th->pending_sigs, __ATOMIC_RELAXED) & ~th->guest_sigmask, 0))
+          deliver_pending_guest_signal(th, uc);
         // Linux rt_sigreturn restores uc_sigmask on return from SIGSYS; mirror the
         // thread's final Darwin mask so sigprocmask/sigreturn/signal delivery persist.
         apply_darwin_mask_to_sigset(th->guest_sigmask, &uc->uc_sigmask);
@@ -2531,6 +2603,7 @@ static int masked_wait(ThreadHost* th, uint32_t dmask, pollfd* fds, nfds_t count
   // dmask blocks stays pending through the wait, and one it opens is acted on.
   struct Waiting {
     ThreadHost* th;
+    bool ended_by_signal = false;
     Waiting(ThreadHost* t, uint32_t mask) : th(t) {
       if (!th) return;
       SigPostHold h;
@@ -2538,7 +2611,7 @@ static int masked_wait(ThreadHost* th, uint32_t dmask, pollfd* fds, nfds_t count
       th->wait_masked = 1;
     }
     ~Waiting() {
-      if (!th) return;
+      if (!th || ended_by_signal) return;
       SigPostHold h;
       th->wait_masked = 0;
     }
@@ -2591,11 +2664,15 @@ static int masked_wait(ThreadHost* th, uint32_t dmask, pollfd* fds, nfds_t count
       }
     }
     // The host handler queues the signal while in ikernel. Let call_leave
-    // select it under the temporary mask and sigreturn restore the old one.
+    // select it under the temporary mask and sigreturn restore the old one. Until then
+    // dmask stays what the thread blocks, for __pthread_kill too, as XNU leaves the mask
+    // of a wait that a signal ended in force for that signal's handler: call_leave ends
+    // it, with the handler's own mask or without one (deliver_pending_guest_signal).
     if (result < 0 && error == EINTR && th) {
       th->sigsuspend_restore_mask = old_dmask;
       th->sigsuspend_temp_mask = dmask;
       th->has_sigsuspend_restore = 1;
+      waiting.ended_by_signal = true;
     }
     pthread_sigmask(SIG_SETMASK, &saved_lmask, nullptr);
     if (result < 0) errno = error;

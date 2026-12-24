@@ -28,6 +28,7 @@
 #include "codesign_parse.h"
 #include "commpage.h"
 #include "darwin.h"
+#include "fastsvc.h"
 #include "gpu.h"
 #include "isa_compat.h"
 #include "log.h"
@@ -95,6 +96,17 @@ int g_nwr_maps = 0;
 vm::Range g_ro_ranges[kMaxRoRanges];
 int g_nro_ranges = 0;
 bool g_cache_ready = false;
+// The fast-svc trampolines there are (emit_svc_trampoline), for a signal that finds a
+// thread in one: leave_svc_trampoline. The shared cache's stay over an exec that keeps the
+// cache's mappings; dyld's own goes with the image.
+struct SvcTrampoline {
+  uint64_t lo;
+  uint32_t sites;
+  bool of_cache;
+};
+constexpr int kMaxSvcTrampolines = 8;
+SvcTrampoline g_svc_trampolines[kMaxSvcTrampolines];
+int g_nsvc_trampolines = 0;
 // An exec can cross a --gpu-only or --gpu-not boundary. The inherited
 // read-only mappings then have the wrong CAMetalContextCreate implementation.
 bool g_cache_metal = false;
@@ -474,14 +486,15 @@ uint64_t alloc_trampoline_near(uint64_t lo, uint64_t hi, uint64_t len, uint64_t 
 }
 
 // Builds a userspace fast-svc trampoline page at `tramp` (size `tramp_len`) for `sites`.
-// Layout:
+// Layout (kernel/fastsvc.h undoes a part of it that has run):
 //   +0x00..+0x17: shared 6-insn dispatcher (saves x15, loads pc_table[i] into fast_uc.pc, br host)
 //   +0x18..+0x1F: .quad &idroid_fast_svc_entry
 //   +0x20..      : N * 16-byte per-site thunks (mrs x17,tpidr_el0; str x16,[x17,#72]; movz x16,#i; b +0)
 //   +pc_table_off: N * 8-byte return PCs (sites[i] + 4)
-bool emit_svc_trampoline(uint64_t tramp, uint64_t tramp_len, const std::vector<uint64_t>& sites) {
-  if (sites.empty() || sites.size() > 65535) return false;
-  uint64_t pc_table_off = 0x20 + sites.size() * 16;
+bool emit_svc_trampoline(uint64_t tramp, uint64_t tramp_len, const std::vector<uint64_t>& sites, bool of_cache) {
+  // (One that leave_svc_trampoline would not know of is not made.)
+  if (sites.empty() || sites.size() > 65535 || g_nsvc_trampolines >= kMaxSvcTrampolines) return false;
+  uint64_t pc_table_off = fastsvc::returns_at(sites.size());
   uint64_t need = pc_table_off + sites.size() * 8;
   if (need > tramp_len || pc_table_off - 4 >= (1ull << 20)) return false;
 
@@ -525,6 +538,8 @@ bool emit_svc_trampoline(uint64_t tramp, uint64_t tramp_len, const std::vector<u
     return false;
   }
   vm::mark(tramp, tramp_len, true);
+  g_svc_trampolines[g_nsvc_trampolines] = {tramp, static_cast<uint32_t>(sites.size()), of_cache};
+  ++g_nsvc_trampolines;
   return true;
 }
 
@@ -857,7 +872,7 @@ void patch_shared_cache_fast_svc(std::vector<vm::Range>& tsd_text, std::vector<T
     if (!svc_sites.empty()) {
       uint64_t tramp_len = vm::round_up(0x20 + svc_sites.size() * 24);
       uint64_t tramp = alloc_trampoline_near(svc_sites.front(), svc_sites.back() + 4, tramp_len);
-      if (tramp && emit_svc_trampoline(tramp, tramp_len, svc_sites)) {
+      if (tramp && emit_svc_trampoline(tramp, tramp_len, svc_sites, true)) {
         if (g_nro_ranges < kMaxRoRanges) {
           g_ro_ranges[g_nro_ranges++] = {tramp, tramp + tramp_len};
         } else {
@@ -1037,6 +1052,7 @@ void map_shared_cache(const char* guest_dir) {
   g_cache_ready = false;
   g_cache_overflow = false;
   g_nexec_maps = 0;
+  g_nsvc_trampolines = 0;
   snprintf(g_cache_dir, sizeof g_cache_dir, "%s", guest_dir);
   char host[path::kMax];
   if (path::resolve(guest_dir, true, host) != 0) fatal("cache dir %s", guest_dir);
@@ -1160,6 +1176,21 @@ void patch_pacga(uint64_t site, uint32_t insn) {
   }
 }
 
+bool leave_svc_trampoline(const fastsvc::Saved& saved, fastsvc::Regs* regs) {
+  for (int i = 0; i < g_nsvc_trampolines; ++i) {
+    const SvcTrampoline& t = g_svc_trampolines[i];
+    const uint64_t code = fastsvc::returns_at(t.sites);
+    if (regs->pc < t.lo || regs->pc - t.lo >= code) continue;
+    fastsvc::Regs back = *regs;
+    if (!fastsvc::undo(back.pc - t.lo, t.sites, reinterpret_cast<const uint64_t*>(t.lo + code), saved, &back) ||
+        !vm::in_guest(back.pc))
+      return false;
+    *regs = back;
+    return true;
+  }
+  return false;
+}
+
 bool is_pacga_branch(uint64_t site, uint32_t insn) {
   if (!g_npacga_regions || (site >= g_corecrypto.lo && site < g_corecrypto.hi)) return false;
   bool code = false;
@@ -1174,6 +1205,10 @@ void reset_and_map_shared_cache(const char* guest_dir) {
   if (g_cache_ready && g_cache_metal == needs_metal() && g_cache_cpu_apps == needs_cpu_apps() &&
       !vm::ro_cache_dirty() && strcmp(guest_dir, g_cache_dir) == 0) {
     vm::reset_keeping(g_ro_ranges, g_nro_ranges);
+    int kept = 0;
+    for (int i = 0; i < g_nsvc_trampolines; ++i)
+      if (g_svc_trampolines[i].of_cache) g_svc_trampolines[kept++] = g_svc_trampolines[i];
+    g_nsvc_trampolines = kept;
     g_nknown = 0;
     register_file(g_cache.dev, g_cache.ino, cache_guest_path());
     for (int f = 0; f < g_nwr_files; ++f) {
@@ -1490,7 +1525,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
               }
               constexpr size_t kMaxOnePage = (vm::kPage - 0x20) / 24;
               if (!sites.empty() && sites.size() <= kMaxOnePage &&
-                  emit_svc_trampoline(dyld_tramp, vm::kPage, sites)) {
+                  emit_svc_trampoline(dyld_tramp, vm::kPage, sites, false)) {
                 for (size_t k = 0; k < sites.size(); ++k) {
                   uint32_t b_insn = 0;
                   if (encode_b(sites[k], dyld_tramp + 0x20 + k * 16, &b_insn)) {

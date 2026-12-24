@@ -107,6 +107,18 @@ constexpr Wake wake(bool guest, bool call, bool past_look, bool handler) {
   return handler ? Wake::kHold : Wake::kLeave;
 }
 
+// What a thread blocks while a handler for dsig runs: what it blocked where the signal
+// was taken, what the action blocks, and the signal itself unless the action says not
+// (SA_NODEFER). Where the signal ended a sigsuspend or pselect, `blocked` is the mask of
+// that wait and not the thread's own from before it, which is the one the handler returns
+// to: XNU's sigsuspend leaves its mask in force and postsig adds to it, so a signal the
+// wait held back stays held back until the handler is done. SIGKILL and SIGSTOP are never
+// blocked.
+constexpr uint32_t handler_mask(uint32_t blocked, uint32_t action_mask, bool nodefer, int dsig) {
+  const uint32_t mask = blocked | action_mask | (nodefer ? 0 : 1u << (dsig - 1));
+  return mask & ~((1u << (9 - 1)) | (1u << (17 - 1)));
+}
+
 // Whether setting `handler` for dsig discards what is pending of it: an ignoring action
 // does, and so does the default where that is to ignore.
 constexpr bool discards_pending(int dsig, uint64_t handler) {

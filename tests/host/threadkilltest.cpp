@@ -1,20 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Host test of what __pthread_kill does with a signal, and its thread with the wake-up
-// (kernel/threadkill.h). Not covered: the delivery itself, which is the host's and needs a
-// guest program (tests/guest/threadkill.c).
+// (kernel/threadkill.h), and of what puts a thread that a handler finds in the trampoline
+// of a system call back in front of the call (kernel/fastsvc.h). Not covered: the delivery
+// itself, which is the host's and needs a guest program (tests/guest/threadkill.c).
 //   scripts/test-host.sh
 #include <cstdint>
 #include <cstdio>
 #include <initializer_list>
 
+#include "../../kernel/fastsvc.h"
 #include "../../kernel/threadkill.h"
 
+namespace fastsvc = idroid::fastsvc;
 using idroid::threadkill::Act;
 using idroid::threadkill::decide;
 using idroid::threadkill::discards_pending;
 using idroid::threadkill::Default;
 using idroid::threadkill::default_of;
+using idroid::threadkill::handler_mask;
 using idroid::threadkill::Open;
 using idroid::threadkill::open_in_guest;
 using idroid::threadkill::Wake;
@@ -32,6 +36,37 @@ static void check(bool ok, const char* what) {
 }
 
 constexpr uint64_t kDefault = 0, kIgnored = 1, kCaught = 0x100004000;
+
+// A thread on its way through a trampoline of three sites, as the instructions
+// loader.cpp emits leave it: `steps` of the ten between site `i` and the entry have run.
+// (x17 is the trampoline's own and not followed.)
+constexpr uint64_t kSites = 3;
+constexpr uint64_t kReturns[kSites] = {0x180001004, 0x180002008, 0x18000300c};
+constexpr uint64_t kTrampoline = 0x1a0000000, kEntry = 0x7000001000;
+struct InCall {
+  fastsvc::Regs regs;
+  fastsvc::Saved saved;
+};
+static InCall run_trampoline(uint64_t i, int steps, const fastsvc::Regs& at_site, const fastsvc::Saved& stale) {
+  InCall c{at_site, stale};
+  const uint64_t thunk = kTrampoline + fastsvc::kThunks + i * fastsvc::kThunkBytes;
+  c.regs.pc = thunk;
+  for (int step = 0; step < steps; ++step) {
+    switch (step) {
+      case 0: break;                                // mrs x17, tpidr_el0
+      case 1: c.saved.x16 = c.regs.x16; break;      // str x16, [x17, #tmp_x16]
+      case 2: c.regs.x16 = i; break;                // movz x16, #i
+      case 3: break;                                // b dispatcher
+      case 4: c.saved.x15 = c.regs.x15; break;      // str x15, [x17, #tmp_x15]
+      case 5: c.regs.x15 = kTrampoline + fastsvc::returns_at(kSites); break;  // adr x15, returns
+      case 6: c.regs.x16 = kReturns[c.regs.x16]; break;                        // ldr x16, [x15, x16, lsl #3]
+      case 7: c.saved.pc = c.regs.x16; break;       // str x16, [x17, #fast_uc.pc]
+      case 8: c.regs.x16 = kEntry; break;           // ldr x16, entry
+    }
+    c.regs.pc = step < 3 ? thunk + 4 * (step + 1) : kTrampoline + 4 * (step - 3);
+  }
+  return c;
+}
 
 int main() {
   // XNU's sigprop: what each signal does when nobody catches it.
@@ -140,6 +175,52 @@ int main() {
   // handler's, and is set back even if the mask said otherwise: there no sigreturn comes.
   check(wake(false, false, false, true) == Wake::kHold, "in another handler it is kept with the host");
   check(wake(false, false, true, true) == Wake::kAgain, "past the last look it is never kept");
+
+  // The mask a handler runs under: what the thread blocked where the signal was taken,
+  // what the action blocks, and the signal itself unless the action says not.
+  constexpr uint32_t kUsr1 = 1u << 29, kUsr2 = 1u << 30, kTerm = 1u << 14, kHup = 1u << 0;
+  check(handler_mask(0, 0, false, 30) == kUsr1, "a handler's own signal is held back while it runs");
+  check(handler_mask(0, 0, true, 30) == 0, "but for SA_NODEFER");
+  check(handler_mask(kHup, kUsr2, false, 30) == (kHup | kUsr2 | kUsr1), "with the thread's mask and the action's");
+  check(handler_mask(kHup, kUsr2, true, 30) == (kHup | kUsr2), "SA_NODEFER takes none of those away");
+  check(handler_mask(kUsr1, 0, true, 30) == kUsr1, "nor a signal the thread blocked itself");
+  // A signal that ended a sigsuspend or pselect: its handler runs under the wait's mask,
+  // so a SIGTERM the wait held back does not come before the handler, though the thread's
+  // own mask from before the wait (0 here, which is what the handler returns to) has it
+  // open.
+  check(handler_mask(kTerm, 0, false, 30) & kTerm, "a signal the wait held back is held back for the handler");
+  check(!(handler_mask(0, 0, false, 30) & kTerm), "which the mask from before the wait would not do");
+  check(handler_mask(~0u, ~0u, false, 30) == (~0u & ~((1u << 8) | (1u << 16))), "SIGKILL and SIGSTOP are never blocked");
+
+  // A thread that a handler finds in a trampoline is set back to the site it came from,
+  // with the registers the site left: wherever among the ten instructions it stands, for
+  // every site, and whatever an earlier call left in the thread's block.
+  {
+    const fastsvc::Regs at_site{0, 0x1515151515151515, 39 /* the call's number */};
+    const fastsvc::Saved stale{0xdead15, 0xdead16, 0xdeadbc};
+    bool all = true;
+    for (uint64_t i = 0; i < kSites; ++i) {
+      for (int steps = 0; steps <= 9; ++steps) {
+        InCall c = run_trampoline(i, steps, at_site, stale);
+        const bool undone = fastsvc::undo(c.regs.pc - kTrampoline, kSites, kReturns, c.saved, &c.regs);
+        all = all && undone && c.regs.pc == kReturns[i] - 4 && c.regs.x15 == at_site.x15 && c.regs.x16 == at_site.x16;
+      }
+    }
+    check(all, "from every instruction of a trampoline the thread is back at its site as it left it");
+    // No instruction of the trampoline's, and a thread that cannot have come from a site.
+    fastsvc::Regs r{0, 1, 2};
+    const fastsvc::Regs same = r;
+    auto unchanged = [&] { return r.pc == same.pc && r.x15 == same.x15 && r.x16 == same.x16; };
+    check(!fastsvc::undo(fastsvc::kDispatcherBytes, kSites, kReturns, stale, &r) && unchanged(),
+          "the entry's address in a trampoline is no instruction");
+    check(!fastsvc::undo(fastsvc::kDispatcherBytes + 4, kSites, kReturns, stale, &r) && unchanged(),
+          "nor is its second half");
+    check(!fastsvc::undo(fastsvc::returns_at(kSites), kSites, kReturns, stale, &r) && unchanged(),
+          "nor are the return addresses");
+    check(!fastsvc::undo(fastsvc::kThunks + 2, kSites, kReturns, stale, &r) && unchanged(), "nor half an instruction");
+    r.x16 = kSites;
+    check(!fastsvc::undo(0, kSites, kReturns, stale, &r) && r.x16 == kSites, "a site the trampoline has not is none");
+  }
 
   if (failures) {
     fprintf(stderr, "threadkilltest: %d failed\n", failures);
