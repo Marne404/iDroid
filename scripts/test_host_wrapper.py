@@ -57,6 +57,7 @@ EXPECTED_HOST_ORDER = [
     "scalertest",
     "signtest",
     "sigpendingtest",
+    "threadkilltest",
     "semtest",
     "sysvsemtest",
     "sysvshmtest",

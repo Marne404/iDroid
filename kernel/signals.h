@@ -96,6 +96,19 @@ struct ThreadHost {
   // startup_lock serializes the unstarted -> started transition with peer thread_set_mach_voucher.
   int32_t startup_lock;
   int32_t unstarted;
+  // __pthread_kill (guest_thread_kill): which of pending_sigs it left here itself, which no
+  // host signal carried and of which a handler is told no sender; and the mask a sigsuspend
+  // or pselect of this thread waits with while it does (wait_masked), which is then the one
+  // that says whether the thread blocks a signal.
+  uint32_t sent_sigs;
+  uint32_t wait_sigmask;
+  int32_t wait_masked;
+  // Which of sent_sigs were sent caught and open: of those a handler is told this process
+  // as the sender, as XNU notes one for a signal that is caught and open when it is sent.
+  uint32_t sent_open_sigs;
+  // kPostSignal is blocked where the thread is now, with one waiting: its handler kept it
+  // back in the handler of another host signal, whose return opens it again.
+  int32_t post_held;
 };
 static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);
 static_assert(__builtin_offsetof(ThreadHost, host_tpidr) == 48);
@@ -159,6 +172,15 @@ inline constexpr int kSuspendSignal = 63;  // a real-time signal no guest signal
 // blocked in inside a system call ends (the waits that would take a message or an event look
 // at thread_ending() before they do).
 inline constexpr int kTerminateSignal = 62;
+// __pthread_kill's wake-up (guest_thread_kill): has a thread look at what is pending for it,
+// interrupting the wait it is blocked in. It carries no signal itself.
+inline constexpr int kPostSignal = 61;
+// Never sent. Every host action of ikernel's blocks it while its handler runs, so the mask
+// a handler is given of the place it interrupted says whether that place is a handler too:
+// one that goes back by the host's sigreturn, which puts that mask back. kPostSignal's
+// handler asks, where it finds its thread neither in guest code nor in a call. A thread that
+// can run guest code has it open (thread_prepare), also past an exec out of a handler.
+inline constexpr int kHandlerMark = 60;
 int thread_suspend_port(uint32_t port);
 int thread_resume_port(uint32_t port);
 // Mach thread_terminate on a thread of this process. As XNU, the thread's blocked wait is
@@ -221,6 +243,11 @@ int guest_masked_poll(ThreadHost* th, uint32_t dmask, pollfd* fds, nfds_t count,
 int guest_sigaltstack(ThreadHost* th, uint64_t nss_addr, uint64_t oss_addr);
 bool guest_sigreturn(ThreadHost* th, ucontext_t* uc, uint64_t uctx_addr, int infostyle, int* err_out);
 bool guest_signal_is_caught(int dsig);
+// __pthread_kill(thread_port, dsig) from the thread whose call uc is: the signal goes to
+// that one thread of this process (kernel/threadkill.h). A Darwin errno, or 0; *process is
+// set for SIGKILL and SIGSTOP, which the caller sends to the process as kill() does. Does
+// not return when the signal ends the process.
+int guest_thread_kill(ucontext_t* uc, uint32_t port, int dsig, bool* process);
 bool guest_signal_has_pending(ThreadHost* th);
 // The signals pending for the thread and blocked (sigpending), as a Darwin 32-bit mask.
 uint32_t guest_sigpending(ThreadHost* th);

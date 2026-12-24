@@ -180,6 +180,8 @@ idroid_fast_svc_entry:
     ldr  x17, [x17, #TH_FAST_MC + MC_PC]
     br   x17
 
+    .globl idroid_fast_svc_slow         // (to here kPostSignal's handler starts the entry again)
+idroid_fast_svc_slow:
 .Lfast_svc_slow:
     add x16, x17, #TH_FAST_MC           // x16 = &th->fast_uc.uc_mcontext
     stp x0,  x1,  [x16, #MC_REGS + 0*8]
@@ -241,8 +243,20 @@ idroid_fast_svc_entry:
     bl  idroid_fast_svc_dispatch
 
     // Back from dispatch (works across fork and workqueue restart()).
+    // The last look before guest code: a signal for this thread that is pending and open
+    // now came after call_leave looked (__pthread_kill's, guest_thread_kill). From here to
+    // idroid_fast_svc_back_end everything is read from the thread's block and nothing is
+    // written, so kPostSignal's handler, which takes nothing outside guest code, sets a
+    // thread it finds in between back to this label (with sp as below) and the look is made
+    // again.
+    .globl idroid_fast_svc_back
+idroid_fast_svc_back:
     mov x17, sp
     and x17, x17, #~(0x40000 - 1)       // x17 = ThreadHost* th
+    ldr w0,  [x17, #TH_PENDING_SIGS]
+    ldr w1,  [x17, #TH_SIGMASK]
+    bic w0,  w0,  w1
+    cbnz w0, .Lfast_svc_look
     msr tpidr_el0, x17                  // restore guest TPIDR_EL0 = th
 
     add x1,  x17, #TH_FAST_Q
@@ -285,6 +299,22 @@ idroid_fast_svc_entry:
     ldr x17, [x16, #MC_PC]              // x17 = return PC (or workqueue restart PC)
     ldr x16, [x16, #MC_REGS + 16*8]     // restore guest x16
     br  x17
+    .globl idroid_fast_svc_back_end
+idroid_fast_svc_back_end:
+
+    // Host world again (as before the dispatch above; the handler may have set the thread
+    // back from where it had the guest's already), and the pending signal's frame is made
+    // on the saved registers.
+.Lfast_svc_look:
+    add x0,  x17, #0x40, lsl #12
+    sub sp,  x0,  #32
+    mov x29, #0
+    ldr x18, [x17, #TH_X18]
+    ldr x0,  [x17, #TH_TPIDR]
+    msr tpidr_el0, x0
+    mov x0,  x17                        // arg0: ThreadHost* th
+    bl  idroid_fast_svc_look
+    b   idroid_fast_svc_back
     .size idroid_fast_svc_entry, .-idroid_fast_svc_entry
 
 // void idroid_signal_entry(int sig, siginfo_t*, void* ucontext)  (SA_SIGINFO|SA_ONSTACK)

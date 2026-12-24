@@ -38,10 +38,10 @@ final class AppCrashes {
     private static final String UUID = "[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}";
     private static final String BUNDLE = "[^/\\p{Cntrl}]{1,128}";
     private static final Pattern CRASH = Pattern.compile(
-            "ikernel: guest (fault|breakpoint \\(brk\\)|illegal instruction) \\("
+            "ikernel: guest (fault|breakpoint \\(brk\\)|illegal instruction|abort) \\("
             + "(?:/Applications|/System/Applications|/(?:private/)?var/containers/Bundle/Application/" + UUID + ")"
             + "/(" + BUNDLE + ")\\.app/(?:PlugIns/(" + BUNDLE + ")\\.appex/)?"
-            + "([A-Za-z][A-Za-z0-9_ -]{0,63}) pid [1-9][0-9]{0,9}\\): signal (4|5|7|8|11)"
+            + "([A-Za-z][A-Za-z0-9_ -]{0,63}) pid [1-9][0-9]{0,9}\\): signal (4|5|6|7|8|11)"
             + " code -?[0-9]{1,10} pc " + WORD + " lr " + WORD + " sp " + WORD + " fault " + WORD);
     private static final Pattern IDENTIFIER = Pattern.compile("0[xX]|[0-9]{7}|[0-9a-fA-F]{12}");
 
@@ -49,6 +49,8 @@ final class AppCrashes {
     private static String signal(String reason, String number) {
         if (reason.equals("breakpoint (brk)")) return number.equals("5") ? "SIGTRAP" : null;
         if (reason.equals("illegal instruction")) return number.equals("4") ? "SIGILL" : null;
+        // abort(): the SIGABRT the program sent itself (kernel/signals.cpp, guest_thread_kill).
+        if (reason.equals("abort")) return number.equals("6") ? "SIGABRT" : null;
         switch (number) {
             case "7": return "SIGBUS";
             case "8": return "SIGFPE";

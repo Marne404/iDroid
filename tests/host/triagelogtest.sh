@@ -20,6 +20,7 @@ ikernel: host fault signal 11 pc 0 lr 0 addr 0x1234 (/x/MobileSafari)
 ikernel: host fault signal 11 pc 0 lr 0x42 addr 0 (/x/MobileSafari)
 ikernel: host fault signal 7 pc 0x123 lr 0 addr 0 (/x/App With Spaces)
   helper's message: ikernel: host fault signal 11 pc 0 lr 0 addr 0 (/x/MobileSafari)
+ikernel: guest abort (/x/Aborts pid 14): signal 6 code 0 pc 0x4321 lr 0x1000 sp 0x2000 fault 0
   libsystem_c.dylib's message: abort() called
   libsystem_c.dylib's message 2: assertion failed
   libsystem_c.dylib's message: helper ended without notice: host signal 9
@@ -110,7 +111,9 @@ grep -qF 'wifi link: no initial reading' "$tmp/sample.out" &&
   ok "sample log: includes wifi link line" || bad "sample log: wifi link line"
 [ "$(section_lines "ended by a guest's signal (program, sender)" "$tmp/sample.out")" = 2 ] &&
   ok "sample log: 2 lines ended by a guest" || bad "sample log: lines ended by a guest"
-grep -qF 'crashes 2  aborts 2  host SIGKILL reports 1  ended by a guest 2  reported faults 1' "$tmp/sample.out" &&
+grep -qF '/x/Aborts  signal 6  pc 0x4321' "$tmp/sample.out" &&
+  ok "sample log: an abort's report among the crashes" || bad "sample log: no abort report among the crashes"
+grep -qF 'crashes 3  aborts 2  host SIGKILL reports 1  ended by a guest 2  reported faults 1' "$tmp/sample.out" &&
   ok "sample log: crash totals" || bad "sample log: crash totals"
 grep -qF 'CPU-only window server 1  jetsam 2  reboots 3' "$tmp/sample.out" &&
   ok "sample log: display/memory totals" || bad "sample log: display/memory totals"
