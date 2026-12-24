@@ -9,7 +9,8 @@
 // too and waits there, so the host's own queue holds most of them and sigtimedwait takes one
 // out. A signal ikernel's handler was handed while the thread was in a call is a bit in
 // ThreadHost::pending_sigs or in the process-wide set ("soft" here), until the thread is
-// back in guest code.
+// back in guest code; one that __pthread_kill sent the thread is such a bit from the start
+// (kernel/threadkill.h).
 //
 // Not as in XNU: XNU looks through the pending signals of every thread of the process. Here
 // the calling thread's soft bits and the process-wide ones are looked at, and what the host
@@ -92,6 +93,11 @@ Found lowest(uint32_t set, uint32_t thread_soft, uint32_t process_soft, const si
 //   bool ignored(int dsig)     the process ignores it now (ignores()): forgotten, not taken
 //   bool interrupted()         the thread is to leave the wait (EINTR)
 //   void dequeued(int dsig)    taken from the host, whose handler will not see it
+//   int wake()                 a host signal of the caller's own that is sent after a soft
+//                              bit was set for this thread, or 0: blocked like the others
+//                              and waited for with them, it only has the wait look again,
+//                              and one that comes between the look and the sleep ends the
+//                              sleep
 //
 // Lowest number first holds for what is pending when this looks. A wait that sleeps takes
 // the signal that ends the sleep, as XNU's does (psignal_internal hands the sleeper that
@@ -106,6 +112,7 @@ int take(uint32_t set, uint32_t* thread_soft, uint32_t* process_soft, Env& env) 
     const int lsig = (set & bit(dsig)) ? linux_of(dsig) : 0;
     if (lsig > 0) sigaddset(&waitable, lsig);
   }
+  if (const int wake = env.wake(); wake > 0) sigaddset(&waitable, wake);
   for (;;) {
     if (env.interrupted()) return 0;
     sigset_t held;

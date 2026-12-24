@@ -110,6 +110,9 @@ struct ThreadHost {
   // kPostSignal is blocked where the thread is now, with one waiting: its handler kept it
   // back in the handler of another host signal, whose return opens it again.
   int32_t post_held;
+  // The set a __sigwait of this thread waits for, while it does (guest_sigwait): for that
+  // time the thread blocks every signal, and __pthread_kill wakes it for one of the set.
+  uint32_t sigwait_set;
 };
 static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);
 static_assert(__builtin_offsetof(ThreadHost, host_tpidr) == 48);

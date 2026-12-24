@@ -40,6 +40,9 @@ constexpr int kHup = 1, kSegv = 11, kTerm = 15, kUsr1 = 30, kUsr2 = 31;
 // A signal of the host's that stands for one of ikernel's own (a suspension, a dump): it has
 // a handler, is never blocked, and no guest signal maps to it.
 static const int kOwn = SIGRTMIN + 1;
+// And one that stands for the wake-up a sender of a soft bit sends after it (__pthread_kill's):
+// it is blocked with the guest's signals where an environment names it, and waited for.
+static const int kWake = SIGRTMIN + 2;
 
 static int to_host(int dsig) {
   switch (dsig) {
@@ -61,7 +64,23 @@ struct Env {
   std::atomic<bool> stop{false};
   int looks = 0;
   uint32_t from_host = 0;
-  int linux_of(int dsig) const { return to_host(dsig); }
+  int wake_sig = 0;
+  // A sender that comes right after a look has read the soft bits, and before the sleep:
+  // on the `late_at`th question for a host number (the first ones are asked before the
+  // wait looks at all, one for each signal of the set) it sets `late_bit` and sends the
+  // wake-up.
+  mutable int asked = 0;
+  int late_at = 0;
+  uint32_t* late_soft = nullptr;
+  uint32_t late_bit = 0;
+  int linux_of(int dsig) const {
+    if (late_at && ++asked == late_at) {
+      __atomic_fetch_or(late_soft, late_bit, __ATOMIC_RELEASE);
+      pthread_kill(pthread_self(), kWake);
+    }
+    return to_host(dsig);
+  }
+  int wake() const { return wake_sig; }
   bool ignored(int dsig) const { return (ignored_set & bit(dsig)) != 0; }
   bool interrupted() {
     ++looks;
@@ -82,6 +101,7 @@ static sigset_t all_mapped() {
 // The wait as ikernel makes it: all blocked first, the wait, the thread's mask again.
 static int wait_as_kernel(uint32_t set, uint32_t* thread_soft, uint32_t* process_soft, Env& env) {
   sigset_t all = all_mapped(), saved;
+  if (env.wake_sig) sigaddset(&all, env.wake_sig);
   pthread_sigmask(SIG_BLOCK, &all, &saved);
   const int dsig = sw::take(set, thread_soft, process_soft, env);
   pthread_sigmask(SIG_SETMASK, &saved, nullptr);
@@ -107,7 +127,8 @@ static void sleep_ms(long ms) {
 }
 
 // A sender: after `delay_ms`, `first` to the process (or to `thread` if `own`), and then,
-// `gap_ms` later, `second` to the process if there is one.
+// `gap_ms` later, `second` to the process if there is one. Before `first`, the bit `soft_bit`
+// in `soft` if there is one.
 struct Send {
   long delay_ms;
   int first;
@@ -116,12 +137,15 @@ struct Send {
   long gap_ms;
   int second;
   Env* stop;
+  uint32_t* soft = nullptr;
+  uint32_t soft_bit = 0;
 };
 
 static void* sender(void* arg) {
   auto* s = static_cast<Send*>(arg);
   sleep_ms(s->delay_ms);
   if (s->stop) s->stop->stop.store(true);
+  if (s->soft) __atomic_fetch_or(s->soft, s->soft_bit, __ATOMIC_RELEASE);
   if (s->own) pthread_kill(s->thread, s->first);
   else if (s->first) kill(getpid(), s->first);
   if (s->second) {
@@ -346,6 +370,54 @@ int main() {
     pthread_join(t, nullptr);
     check(got == kUsr1 && ms >= 140, "a signal of ikernel's own does not end the wait");
     check(g_own.load() == 1 && env.looks >= 2, "its handler ran and the wait looked again");
+  }
+  {
+    // A soft bit set while the wait sleeps, and the wake-up after it: the wait takes the
+    // bit, and the wake-up's handler does not run (it is waited for, not let in).
+    struct sigaction wsa{};
+    wsa.sa_handler = on_own_signal;
+    sigaction(kWake, &wsa, nullptr);
+    const int own_before = g_own.load();
+    Env env;
+    env.wake_sig = kWake;
+    Send s{100, kWake, true, pthread_self(), 0, 0, nullptr, &thread_soft, bit(kUsr1)};
+    pthread_t t;
+    timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    pthread_create(&t, nullptr, sender, &s);
+    int got = wait_as_kernel(bit(kUsr1), &thread_soft, &process_soft, env);
+    long ms = ms_since(t0);
+    pthread_join(t, nullptr);
+    check(got == kUsr1 && ms >= 90 && thread_soft == 0 && env.from_host == 0,
+          "a soft bit set while the wait sleeps is taken once its wake-up comes");
+    check(g_own.load() == own_before, "the wake-up is waited for: its handler does not run");
+    // The sender comes between the look and the sleep: the wake-up, blocked since before
+    // the look, is pending by then, and the sleep ends on it at once.
+    Env late;
+    late.wake_sig = kWake;
+    late.late_at = 2;
+    late.late_soft = &thread_soft;
+    late.late_bit = bit(kUsr1);
+    got = wait_as_kernel(bit(kUsr1), &thread_soft, &process_soft, late);
+    check(got == kUsr1 && thread_soft == 0 && late.looks == 2,
+          "a soft bit set between the look and the sleep ends the sleep");
+    // A wake-up with nothing behind it (its signal was taken before it came) is no signal.
+    Env idle;
+    idle.wake_sig = kWake;
+    Send s2{100, SIGUSR1, false, pthread_self(), 0, 0, nullptr};
+    sigset_t wake_set, saved;
+    sigemptyset(&wake_set);
+    sigaddset(&wake_set, kWake);
+    pthread_sigmask(SIG_BLOCK, &wake_set, &saved);
+    pthread_kill(pthread_self(), kWake);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    pthread_create(&t, nullptr, sender, &s2);
+    got = wait_as_kernel(bit(kUsr1), &thread_soft, &process_soft, idle);
+    ms = ms_since(t0);
+    pthread_join(t, nullptr);
+    pthread_sigmask(SIG_SETMASK, &saved, nullptr);
+    check(got == kUsr1 && ms >= 90 && idle.looks == 2, "a wake-up with no soft bit only has the wait look again");
+    check(g_own.load() == own_before, "(and is gone with that)");
   }
   {
     // Unless the thread is to leave.

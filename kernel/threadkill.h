@@ -10,7 +10,8 @@
 // and what is done about it is what holds when the thread opens its mask: a handler set
 // meanwhile takes it, an ignoring action set meanwhile discards it (discards_pending), and
 // otherwise its default is taken. The mask is the one the thread waits with while it is in
-// sigsuspend or pselect. A signal the thread leaves open is acted on at once: a caught one
+// sigsuspend or pselect; in __sigwait it blocks every signal, and is woken to take one of
+// the set it waits for. A signal the thread leaves open is acted on at once: a caught one
 // is left pending in the same way and the thread is made to look (a host signal of
 // ikernel's own, kPostSignal, which carries nothing: the signal is where ikernel put it,
 // and gone from there once an action that ignores is set); one that ends the process ends
@@ -75,6 +76,13 @@ constexpr Act decide(int dsig, uint64_t handler, bool deliverable, bool blocked)
       return blocked ? Act::kPend : Act::kEnd;
   }
   return Act::kLeft;
+}
+
+// Whether the thread named is made to look at what was left pending for it: one that has
+// the signal open, and one that waits for it in __sigwait (`waited`), which blocks every
+// signal for that time and takes one of its set off what is pending (kernel/sigwait.h).
+constexpr bool wakes(Act act, bool waited) {
+  return act == Act::kSend || (act == Act::kPend && waited);
 }
 
 // What the handler of the wake-up does about a pending signal the thread has open, with

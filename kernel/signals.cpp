@@ -1382,6 +1382,7 @@ ThreadHost* thread_prepare() {
   th->post_held = 0;
   th->wait_sigmask = 0;
   th->wait_masked = 0;
+  th->sigwait_set = 0;
   th->sigsuspend_restore_mask = 0;
   th->sigsuspend_temp_mask = 0;
   th->has_sigsuspend_restore = 0;
@@ -2733,25 +2734,44 @@ int guest_sigwait(ThreadHost* th, uint64_t set_addr, uint64_t sig_addr) {
       if (dsig == 20 /*SIGCHLD*/ && g_sigchld_autoreap.load(std::memory_order_acquire))
         proc::reap_auto_reaped_children();
     }
+    // __pthread_kill's, for a signal of the set that it left with this thread.
+    int wake() const { return kPostSignal; }
   } env{th};
 
   // Blocked on the host before the look for what is pending, as masked_wait does and for
   // the same reason; and all of them, not the set alone, because XNU blocks every signal
   // outside the set while the thread waits (see sigwait::take). The guest's own mask stays
-  // as it is: nothing reads it while the thread is in this call. A signal the handler of a
-  // thread of ikernel's own puts into the process-wide set wakes nobody; no such thread
-  // has a guest signal open.
+  // as it is. What __pthread_kill reads of this thread is sigwait_set, for as long as the
+  // wait lasts: every signal is left pending as one the thread blocks, and for one of the
+  // set the thread is sent the wake-up, which is blocked here with the signals and waited
+  // for with them (guest_thread_kill). A signal the handler of a thread of ikernel's own
+  // puts into the process-wide set wakes nobody; no such thread has a guest signal open.
   sigset_t all_deliv, saved_lmask;
   sigemptyset(&all_deliv);
+  sigaddset(&all_deliv, kPostSignal);
   for (int dsig : kDeliverableDarwinSigs) {
     int lsig = proc::darwin_signal_to_linux(dsig);
     if (lsig > 0) sigaddset(&all_deliv, lsig);
   }
   pthread_sigmask(SIG_BLOCK, &all_deliv, &saved_lmask);
+  if (th) {
+    SigPostHold h;
+    th->sigwait_set = set;
+  }
   int dsig;
   {
     threads::BlockingGuard bg;
     dsig = sigwait::take(set, th ? &th->pending_sigs : nullptr, &g_pending_guest_sigs, env);
+  }
+  if (th) {
+    // The wait took its signal off what is pending and knows nothing of __pthread_kill's
+    // notes on it: they go here, of every signal that is pending no more. (One sent again
+    // since has set its bit again, and keeps the notes of that.)
+    SigPostHold h;
+    th->sigwait_set = 0;
+    const uint32_t pending = __atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE);
+    __atomic_fetch_and(&th->sent_sigs, pending, __ATOMIC_ACQ_REL);
+    __atomic_fetch_and(&th->sent_open_sigs, pending, __ATOMIC_ACQ_REL);
   }
   // What came meanwhile and is open in the thread's own mask is delivered from here on:
   // to ikernel's handler now, and to the guest's as the call returns.
@@ -2887,7 +2907,11 @@ int guest_thread_kill(ucontext_t* uc, uint32_t port, int dsig, bool* process) {
       auto* k = static_cast<Kill*>(ctx);
       if (!k->wanted) return;
       const uint32_t bit = 1u << (k->dsig - 1);
-      k->act = threadkill::decide(k->dsig, k->handler, k->deliverable, (blocked_now(th) & bit) != 0);
+      // A thread in __sigwait blocks every signal for the time of the wait, and takes one
+      // of its set itself (guest_sigwait).
+      const uint32_t waited = th->sigwait_set;
+      k->act = threadkill::decide(k->dsig, k->handler, k->deliverable,
+                                  waited != 0 || (blocked_now(th) & bit) != 0);
       // SIGEMT has no host signal to end the process on.
       if (k->lsig <= 0 && k->handler == 0 &&
           (k->act == threadkill::Act::kEnd || k->act == threadkill::Act::kPend))
@@ -2907,8 +2931,9 @@ int guest_thread_kill(ucontext_t* uc, uint32_t port, int dsig, bool* process) {
       // it is blocked in, or its own code (idroid_signal_dispatch). Not the signal's own
       // host number: that would carry the signal a second time, past an action that
       // ignores set meanwhile, and would meet the host's default once a handler for one
-      // run has had its run. The calling thread itself looks as it leaves this call.
-      if (k->act == threadkill::Act::kSend && th != g_tls_th) {
+      // run has had its run. The calling thread itself looks as it leaves this call. A
+      // thread in __sigwait is woken the same way for a signal of its set.
+      if (threadkill::wakes(k->act, (waited & bit) != 0) && th != g_tls_th) {
         if (syscall(SYS_tgkill, getpid(), th->host_tid, kPostSignal) != 0) k->err = errno;
       }
     }, &k);

@@ -23,6 +23,7 @@ using idroid::threadkill::Open;
 using idroid::threadkill::open_in_guest;
 using idroid::threadkill::Wake;
 using idroid::threadkill::wake;
+using idroid::threadkill::wakes;
 
 static int failures;
 
@@ -175,6 +176,18 @@ int main() {
   // handler's, and is set back even if the mask said otherwise: there no sigreturn comes.
   check(wake(false, false, false, true) == Wake::kHold, "in another handler it is kept with the host");
   check(wake(false, false, true, true) == Wake::kAgain, "past the last look it is never kept");
+
+  // Who is sent the wake-up: a thread that has the signal open, and one in __sigwait, which
+  // blocks every signal while it waits, for a signal of its set.
+  check(wakes(Act::kSend, false), "a thread with the signal open is made to look");
+  check(!wakes(Act::kPend, false), "one that blocks it is not");
+  check(wakes(Act::kPend, true), "unless it waits for the signal in sigwait");
+  check(!wakes(Act::kDrop, true) && !wakes(Act::kLeft, true) && !wakes(Act::kProcess, true),
+        "a signal that is not left with the thread wakes no wait for it");
+  check(wakes(decide(30, 0, true, true), true), "sigwait: a signal that would end the process is left for the wait");
+  check(wakes(decide(19, 0, true, true), true), "sigwait: so is a SIGCONT with its default");
+  check(!wakes(decide(20, 0, true, true), true) && !wakes(decide(30, 1, true, true), true),
+        "sigwait: a signal the process ignores is forgotten, as XNU forgets it when it is sent");
 
   // The mask a handler runs under: what the thread blocked where the signal was taken,
   // what the action blocks, and the signal itself unless the action says not.
