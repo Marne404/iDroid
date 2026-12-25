@@ -92,6 +92,7 @@ HOST_TESTS="
   deviceidtest
   iokittest
   scalertest
+  canceltest
   signtest
   sigpendingtest
   semtest
@@ -287,6 +288,7 @@ if [ -x "$CXX" ]; then
   link_test deviceidtest   tests/host/deviceidtest.cpp "$OBJ/device_id.o" "$OBJ/path.o" "$OBJ/darwin.o"
   link_test iokittest      tests/host/iokittest.cpp "$OBJ/iokit.o" "$OBJ/device_id.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/log.o"
   link_test scalertest     tests/host/scalertest.cpp "$OBJ/scaler.o" "$OBJ/log.o"
+  link_test canceltest     tests/host/canceltest.cpp
   link_test signtest       tests/host/signtest.cpp
   link_test sigpendingtest tests/host/sigpendingtest.cpp
   link_test codesigntest   tests/host/codesigntest.cpp
@@ -487,6 +489,10 @@ if [ "$TARGET" = local ] && [ ! -x build/host/deviceidtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     tests/host/deviceidtest.cpp kernel/device_id.cpp kernel/path.cpp kernel/darwin.cpp -o build/host/deviceidtest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/canceltest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/canceltest.cpp -o build/host/canceltest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/signtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \

@@ -3,7 +3,8 @@
 // Host test of the POSIX semaphore counter (kernel/sem.cpp): a post adds exactly one
 // token, a wait takes one and sleeps at zero, and the value is shared across fork, as a
 // named semaphore's is. XNU's sem_post signals the semaphore once, so a post that added
-// two would let a second wait through with no post.
+// two would let a second wait through with no post. A wait that would sleep ends instead
+// for a thread that is ending, and for one in a cancellation point whose cancellation is due.
 //   scripts/test-host.sh
 #include <sys/wait.h>
 #include <unistd.h>
@@ -18,8 +19,9 @@
 #include "../../kernel/shm.h"
 
 namespace idroid {
-static bool ending;
+static bool ending, canceled;
 bool thread_ending() { return ending; }
+bool thread_cancel_due() { return canceled; }
 namespace commpage {
 uint64_t host_frequency() { return 1000000000; }
 }  // namespace commpage
@@ -70,6 +72,14 @@ int main() {
   check(sem::wait(v) == darwin::EINTR_ && v->load() == 1, "termination leaves a posted token available");
   ending = false;
   check(sem::wait(v) == 0, "a live waiter can consume the token");
+
+  // sem_wait is a cancellation point: a cancellation that is due ends it where it would
+  // sleep, and a wait that finds its token is whole.
+  canceled = true;
+  check(sem::wait(v) == darwin::EINTR_, "a cancellation that is due ends an empty wait");
+  sem::post(v);
+  check(sem::wait(v) == 0 && v->load() == 0, "and leaves a wait that finds a token whole");
+  canceled = false;
 
   // A waiter in another process sleeps until the post, and takes exactly one token.
   v->store(0);

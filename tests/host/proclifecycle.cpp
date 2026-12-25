@@ -18,6 +18,7 @@
 // No guest signal-entry wrapper is needed by these native host threads.
 namespace idroid {
 bool thread_ending() { return false; }
+bool thread_cancel_due() { return false; }
 static thread_local ThreadHost* test_thread;
 ThreadHost* current_thread() { return test_thread; }
 namespace threads {

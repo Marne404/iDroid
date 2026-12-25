@@ -14,6 +14,9 @@ int wait(std::atomic<uint32_t>* value) {
     if (v > 0) {
       if (value->compare_exchange_weak(v, v - 1)) return 0;
     } else {
+      // sem_wait is a cancellation point (sem_wait_nocancel is none): where it would wait,
+      // a cancellation that is due ends it, as it ends XNU's wait.
+      if (thread_cancel_due()) break;
       shm::wait(value, 0, -1);
     }
   }

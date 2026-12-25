@@ -31,6 +31,7 @@
 #include <new>
 
 #include "avc.h"
+#include "cancel.h"
 #include "iokit.h"
 #include "commpage.h"
 #include "cpu_topo.h"
@@ -810,6 +811,133 @@ bool stop_exec_siblings() {
   return alone;
 }
 
+namespace {
+
+// Applies one of cancel.h's rules to the thread's word; the state it found.
+uint32_t cancel_apply(ThreadHost* th, uint32_t (*rule)(uint32_t)) {
+  uint32_t was = __atomic_load_n(&th->cancel, __ATOMIC_SEQ_CST);
+  while (!__atomic_compare_exchange_n(&th->cancel, &was, rule(was), false, __ATOMIC_SEQ_CST,
+                                      __ATOMIC_SEQ_CST)) {
+  }
+  return was;
+}
+
+// Interrupts `th` (host thread `tid`) if it is still in the cancellation point `call` with its
+// cancellation due, and says whether it was. Not in a later call of its, such as one a
+// cleanup handler makes once the thread has been told, which is to be whole.
+//
+// Looking and sending are two steps, and the thread can leave the call between them. So this
+// thread says that it is at it before it looks (cancel_kick, two for each such thread), and
+// that it sends before it sends (bit 0); the thread clears cancel_point before it looks at
+// cancel_kick (trap.cpp). Either this thread finds the call left and sends nothing, or the
+// thread finds this one at it and waits in thread_cancel_settle until the signal is queued,
+// and takes it there.
+bool cancel_interrupt(ThreadHost* th, int32_t tid, uint32_t call) {
+  RetiredHold h;  // (the block is still that thread's)
+  if (!live_has(th) || th->host_tid != tid) return false;
+  __atomic_fetch_add(&th->cancel_kick, 2, __ATOMIC_SEQ_CST);
+  const bool there = __atomic_load_n(&th->cancel_point, __ATOMIC_SEQ_CST) == call &&
+                     cancel::due(__atomic_load_n(&th->cancel, __ATOMIC_SEQ_CST));
+  if (there) {
+    __atomic_fetch_or(&th->cancel_kick, 1, __ATOMIC_SEQ_CST);
+    // (The host has a limit for queued signals of this kind. One it refuses is made up for
+    // by the next: whoever is told that the thread is there comes again.)
+    syscall(SYS_tgkill, getpid(), tid, kTerminateSignal);
+  }
+  __atomic_fetch_sub(&th->cancel_kick, 2, __ATOMIC_SEQ_CST);
+  return there;
+}
+
+struct CancelPump {
+  ThreadHost* th;
+  int32_t tid;
+  uint32_t call;
+};
+
+// A signal that arrives before the call's wait has begun ends nothing, and how long a
+// thread takes from its look for the mark to its wait has no bound. So the thread is
+// interrupted again and again, at growing intervals (four times a second in the end), for
+// as long as it is in that call with its cancellation due. The waits that go on when they
+// are interrupted look for the cancellation themselves (thread_cancel_due), so this ends
+// with the first interruption that finds the thread waiting.
+void* cancel_pump(void* arg) {
+  const CancelPump p = *static_cast<CancelPump*>(arg);
+  delete static_cast<CancelPump*>(arg);
+  for (long ms = 2;; ms = ms < 128 ? ms * 2 : 250) {
+    struct timespec ts = {ms / 1000, (ms % 1000) * 1000 * 1000};
+    nanosleep(&ts, nullptr);
+    if (!cancel_interrupt(p.th, p.tid, p.call)) return nullptr;
+  }
+}
+
+}  // namespace
+
+void thread_cancel_settle(ThreadHost* th) {
+  // cancel_point is 0 by now, so whoever begins to look from here on sends nothing. Those
+  // who looked before are counted, and each has its signal queued before it stops counting.
+  while (__atomic_load_n(&th->cancel_kick, __ATOMIC_SEQ_CST) > 1) sched_yield();
+  // If one was sent, it is queued for this thread now, or taken. The host delivers a queued
+  // signal on a thread's way back from a host call at the latest, before the thread's next
+  // instruction: so after one more call none is left for the next call that blocks. Its
+  // handler ends nothing here (idroid_signal_dispatch, outside guest code).
+  if (__atomic_fetch_and(&th->cancel_kick, ~1u, __ATOMIC_SEQ_CST) & 1) sched_yield();
+}
+
+int thread_markcancel(uint32_t port) {
+  ThreadHost* th;
+  int32_t tid;
+  uint32_t call;
+  {
+    // Held as in thread_terminate_port: the block is the thread's that the port names.
+    const uint64_t key = ipc::kobject_key(port, mig::Kobj::kThread);
+    RetiredHold h;
+    th = key ? live_find_key(key) : nullptr;
+    if (!th) return d::ESRCH_;
+    // Marked before, or it does not take cancellation: nothing of its to interrupt.
+    if (!cancel::interrupts(cancel_apply(th, cancel::mark))) return 0;
+    tid = th->host_tid;
+    call = __atomic_load_n(&th->cancel_point, __ATOMIC_SEQ_CST);
+  }
+  // Outside a cancellation point the thread needs nothing: the next one it begins finds the
+  // mark (trap.cpp sets cancel_point before it looks, and the mark is made before the look
+  // here, so one of the two sees the other). In one, the signal ends the wait the call is
+  // blocked in, and nearly always the first does. Where the thread is still in that call a
+  // millisecond later, it had not begun its wait (or its wait goes on when interrupted),
+  // and a thread of ikernel's own keeps at it, so that pthread_cancel does not wait.
+  if (!call || !cancel_interrupt(th, tid, call)) return 0;
+  struct timespec ts = {0, 1000 * 1000};
+  nanosleep(&ts, nullptr);
+  if (!cancel_interrupt(th, tid, call)) return 0;
+  auto* pump = new CancelPump{th, tid, call};
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  pthread_attr_setstacksize(&attr, 256 * 1024);
+  pthread_t t;
+  const int err = create_host_thread(&t, &attr, cancel_pump, pump);
+  pthread_attr_destroy(&attr);
+  if (err) cancel_pump(pump);  // (no thread to be had: this one keeps at it, until it is done)
+  return 0;
+}
+
+int thread_canceled(ThreadHost* th, int action) {
+  uint32_t was = __atomic_load_n(&th->cancel, __ATOMIC_SEQ_CST);
+  for (;;) {
+    const cancel::Asked a = cancel::canceled(was, action);
+    if (!a.ok) return d::EINVAL_;
+    if (__atomic_compare_exchange_n(&th->cancel, &was, a.next, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+      return 0;
+  }
+}
+
+void thread_disable_cancel(ThreadHost* th) { cancel_apply(th, cancel::disable); }
+
+bool thread_cancel_due() {
+  // cancel_point is the thread's own to set, and set for the length of a cancellation point.
+  return g_tls_th && __atomic_load_n(&g_tls_th->cancel_point, __ATOMIC_RELAXED) &&
+         cancel::due(__atomic_load_n(&g_tls_th->cancel, __ATOMIC_SEQ_CST));
+}
+
 int thread_resume_port(uint32_t port) {
   RetiredHold h;
   ThreadHost* th = live_find(port);
@@ -1247,6 +1375,10 @@ ThreadHost* thread_prepare() {
   th->cpu_register = cpu_topo::cpu_register(topo, cpu_topo::thread_cpu(topo, threads.fetch_add(1)));
   th->startup_lock = 0;
   th->unstarted = 0;
+  th->cancel = 0;
+  th->cancel_point = 0;
+  th->cancel_calls = 0;
+  th->cancel_kick = 0;
   g_tls_th = th;
   live_add(th);
   stack_t ss{};
@@ -2244,6 +2376,9 @@ static int masked_wait(ThreadHost* th, uint32_t dmask, pollfd* fds, nfds_t count
     int lsig = proc::darwin_signal_to_linux(dsig);
     if (lsig > 0) sigaddset(&all_deliv, lsig);
   }
+  // And ikernel's own that ends a wait, so that a request to end and a cancellation find the
+  // thread before its look for them or in the wait, never between the two.
+  sigaddset(&all_deliv, kTerminateSignal);
   pthread_sigmask(SIG_BLOCK, &all_deliv, &saved_lmask);
   lmask = saved_lmask;
   apply_darwin_mask_to_sigset(dmask, &lmask);
@@ -2263,7 +2398,10 @@ static int masked_wait(ThreadHost* th, uint32_t dmask, pollfd* fds, nfds_t count
     uint32_t th_pend = th ? __atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE) : 0;
     uint32_t gl_pend = __atomic_load_n(&g_pending_guest_sigs, __ATOMIC_ACQUIRE);
     int result = -1, error = EINTR;
-    if (!((th_pend | gl_pend) & ~dmask)) {
+    // A cancellation that is due ends the wait of a cancellation point (sigsuspend and
+    // pselect, not their _nocancel twins) as a signal does: one the wait has taken already
+    // is still delivered under the temporary mask, and does not end with the thread.
+    if (!((th_pend | gl_pend) & ~dmask) && !thread_cancel_due()) {
       threads::BlockingGuard bg(timeout != 0);
       if (!fds) {
         ::sigsuspend(&lmask);
@@ -2298,8 +2436,8 @@ int guest_masked_poll(ThreadHost* th, uint32_t dmask, pollfd* fds, nfds_t count,
 // __sigwait(set, sig) and __sigwait_nocancel: the thread takes a pending signal of the set,
 // or sleeps until one comes, and is told its number. The rules and the wait itself are
 // kernel/sigwait.h's; here is what they need of ikernel. A Darwin errno, or 0.
-// (__sigwait first tests for a pthread cancellation, which ikernel does not keep: the two
-// are the same call for now.)
+// __sigwait is a cancellation point: it tests for a cancellation first (trap.cpp), and one
+// that becomes due while it waits ends the wait. __sigwait_nocancel waits on.
 int guest_sigwait(ThreadHost* th, uint64_t set_addr, uint64_t sig_addr) {
   // XNU's order: no set at all is EINVAL, one that cannot be read EFAULT, and one that is
   // empty once SIGKILL and SIGSTOP are out of it EINVAL again.
@@ -2329,10 +2467,11 @@ int guest_sigwait(ThreadHost* th, uint64_t set_addr, uint64_t sig_addr) {
       return sigwait::ignores(dsig, handler, host_ignores);
     }
     // thread_terminate: the thread ends as the call returns (its signal is sent until it
-    // does, so one that comes between this look and the sleep is not the last). A signal of
-    // ikernel's own for anything else (a suspension, a dump) only has the wait look again:
-    // libc's sigwait() answers 0 for EINTR, so the guest must not see one without cause.
-    bool interrupted() const { return th && load(&th->terminating) != 0; }
+    // does, so one that comes between this look and the sleep is not the last). And so for a
+    // cancellation that is due in __sigwait (cancel_pump). A signal of ikernel's own for
+    // anything else (a suspension, a dump) only has the wait look again: libc's sigwait()
+    // answers 0 for EINTR, so the guest must not see one without cause.
+    bool interrupted() const { return th && (load(&th->terminating) != 0 || thread_cancel_due()); }
     // A SIGCHLD taken here never reaches ikernel's handler, which is what asks for the
     // children of a process that does not wait for them to be collected.
     void dequeued(int dsig) const {
@@ -2521,6 +2660,9 @@ void guest_signals_on_fork(ThreadHost* th) {
     th->location_wait = nullptr;
     th->startup_lock = 0;
     th->unstarted = 0;
+    th->cancel = 0;  // the child's thread is a new one, as XNU's is
+    th->cancel_point = 0;
+    th->cancel_kick = 0;  // (whoever was interrupting it is not here)
   }
 }
 
@@ -2558,6 +2700,8 @@ void guest_signals_on_exec(ThreadHost* th) {
     th->location_wait = nullptr;
     th->startup_lock = 0;
     th->unstarted = 0;
+    th->cancel = 0;
+    th->cancel_point = 0;
   }
 }
 
