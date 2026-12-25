@@ -35,6 +35,7 @@ func TestQuarantineBrokenPosters(t *testing.T) {
 	}
 	kept := []string{
 		config(clockPosterID, "GOOD", ambientPosterRole, "some.descriptor"),
+		config(clockPosterID, "BLANK-ROLE", "\n", ""),
 		config(clockPosterID, "NO-ROLE", "", "some.descriptor"),
 		config(clockPosterID, "LOCKSCREEN", "PRPosterRoleLockScreen", ""),
 		config("com.apple.other.Poster", "OTHER", ambientPosterRole, ""),
