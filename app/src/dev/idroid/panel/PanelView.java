@@ -447,7 +447,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         draw();
     }
 
-    /** The boot ended before the Home Screen: the reason takes the screen, frames or not. */
+    /** iOS did not start, or it stopped: the reason takes the screen, frames or not. */
     void showFailure(String line, String detail) {
         status = line;
         statusDetail = detail;
@@ -1240,8 +1240,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                             if (away && turned) c.clipRect(0, 0, 0, 0);
                             else if (watch) c.clipPath(outline); else c.clipRect(screen);
                             if (failed) {
-                                // The boot ended and the Home Screen never came: the reason is the screen,
-                                // whatever the link still sends from a panel that answers but went nowhere.
+                                // iOS is gone: the reason is the screen, whatever the link still sends
+                                // from a panel that answers but goes nowhere.
                                 drawFailure(c);
                             } else {
                                 // The frames the link brings are under the animation, which fades off them;
@@ -1489,9 +1489,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     /**
-     * The boot ended before the Home Screen: what failed, and the log's word on it, where the
-     * picture would be. The link can still answer (a panel that never reached SpringBoard):
-     * frames do not take this away.
+     * iOS did not start, or it stopped: which, and the log's word on it, where the picture
+     * would be. The link can still answer (a panel that never reached SpringBoard): frames do
+     * not take this away.
      */
     private void drawFailure(Canvas c) {
         textPaint.setAlpha(230);
@@ -1584,9 +1584,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 sideButtonHandler.post(() -> reconcileGuestLock(false));
             }
         }
-        // The panel disappears several seconds before launchd finishes Power Off.
-        // Replaying the intro here makes the shutdown look like another boot.
-        if (!mac && !watch && splashStart == 0 && up(now)) bootShown = true;
+        if (splashStart == 0 && up(now)) {
+            // The panel disappears several seconds before launchd finishes Power Off.
+            // Replaying the intro here makes the shutdown look like another boot.
+            if (!mac && !watch) bootShown = true;
+            if (stats != null) stats.show();
+        }
         return shown(now);
     }
 

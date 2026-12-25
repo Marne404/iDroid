@@ -441,6 +441,12 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   currently disabled (`PanelView.ANIMATE`) so 60 FPS redraws do not compete for CPU during
   iOS boot. `tools/gen_logo.py` generates the launcher icon vectors and
   `assets/idroid-logo.svg`.
+- **iOS's end (`Kernel.java`).** `watchEnd` waits for launchd's process, or `watchReattached` for
+  that of a system an earlier app process booted. Power Off and Restart in iOS say what they
+  want in launchd's exit status and in `ikernel.reboot`: the app closes, or boots iOS again. Any
+  other end nobody asked for is a failure, whenever it comes. The background service stops, the
+  processes launchd left behind end, and the panel says that iOS did not start or, where it had
+  come up, that it stopped, with the log's last word on it. Coming back to iDroid boots iOS.
 - **IPA installer (`InstallActivity.java`, `Installer.java`, `guest/installer/`).** Sharing
   or opening an `.ipa` with iDroid ("Install in iOS") unpacks the `.app` into an inbox in
   the root; the guest daemon `dev.idroid.installd` (`guest/installer/idroid-installd.m`)

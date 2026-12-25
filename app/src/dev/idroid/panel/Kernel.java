@@ -142,16 +142,13 @@ final class Kernel {
             // starts again only in a process that boots or reattaches, so restore it here
             // with the alarm choice that guest booted with.
             if (WatchActivity.companion) resumeClockRelay(c, new File(home(c), CLOCK_BOOT));
-            // No Process handle here, so only this watcher sees the guest end: it stops
-            // the Wi-Fi bridge's link and a restored clock relay with it.
-            if (current.wifiBridge() || WatchActivity.companion) {
-                final int reattachBoot;
-                synchronized (bootLock) {
-                    reattachBoot = ++generation;
-                }
-                if (current.wifiBridge()) WifiLink.start(c);
-                watchReattached(c.getApplicationContext(), new File(home(c), "ikernel.reboot"), reattachBoot);
+            // No Process handle here, so only this watcher sees the guest end.
+            final int reattachBoot;
+            synchronized (bootLock) {
+                reattachBoot = ++generation;
             }
+            if (current.wifiBridge()) WifiLink.start(c);
+            watchReattached(c.getApplicationContext(), new File(home(c), "ikernel.reboot"), reattachBoot);
             return State.RUNNING;
         }
         WifiLink.stop();
@@ -517,13 +514,6 @@ final class Kernel {
         return carPlayBluetoothBoot == generation && started() && !ended();
     }
 
-    /** Reports on a boot that ended, unless a later one has begun meanwhile. */
-    static void report(int boot, Runnable report) {
-        synchronized (bootLock) {  // a boot cannot begin between the check and the report
-            if (boot == generation) report.run();
-        }
-    }
-
     /**
      * Whether the system this app process started has ended: its first process, the one that
      * runs launchd. False while it runs, and when this process did not start it (a system
@@ -668,7 +658,7 @@ final class Kernel {
             switchLocked(c, d);
         } else if (d == Device.WATCH && Device.current(c) == Device.PHONE) {
             WatchActivity.retire(c);
-            killAll(true);
+            killAll(false, true);
         }
         File home = d.home(c), trash = trash(c);
         GuestFiles.cancelAppCryptexBackfill(new File(home, "root"));
@@ -814,10 +804,17 @@ final class Kernel {
         }
     }
 
-    /** What the activity on screen does when iOS ends itself (MainActivity). */
+    /** What the activity on screen does when iOS ends (MainActivity). On no particular thread, and no boot meanwhile. */
     interface EndListener {
-        /** Called on no particular thread; the system is off and, for a restart, not yet booted. */
+        /** iOS ended itself: the system is off and, for a restart, not yet booted. */
         void onEnd(boolean restart);
+
+        /**
+         * It ended and nobody had asked for that. `ran`: it had come up, so it did not fail to
+         * start. `phantom`: Android's child process limit is the likely cause. `why`: else the
+         * log's last word on it (Kernel.why), or null.
+         */
+        void onFailure(boolean ran, boolean phantom, String why);
     }
 
     /** The activity on screen's, or null: then a restart boots here, and the next start shows it. */
@@ -836,22 +833,24 @@ final class Kernel {
      * ikernel answers by writing ikernel.reboot beside the root ("halt" or "restart"), and
      * ending launchd's process with status 'H' or 'R'. If the boot that started `p` is still
      * the latest, under the lock a boot and a watcher's report share, its end is taken as
-     * intended: the marker is consumed, the boot's generation moves on (so the boot watcher
-     * does not report it as a failure), and the system is shut down. Then the activity on
-     * screen is told (onEnd): it closes for a shut down, and boots again and recreates its
-     * links (new ports) for a restart.
+     * intended: the marker is consumed, the boot's generation moves on, and the system is shut
+     * down. Then the activity on screen is told (onEnd): it closes for a shut down, and boots
+     * again and recreates its links (new ports) for a restart.
+     *
+     * Any other end, seconds or hours after the boot, is a failure (a guest process trapped, a
+     * daemon crash-looped until launchd gave up, Android killed launchd): guestFailed.
      */
     private static void watchEnd(Context c, Process p, File ended, int boot) {
         Thread t = new Thread(() -> {
-            boolean phantom = false;
+            boolean failed = false, phantom = false;
             try {
                 try {
                     p.waitFor();
                 } catch (InterruptedException e) {
                     return;
                 }
-                int unexpected = guestEnded(c, p, ended, boot);
-                if (unexpected >= 0) phantom = inspectUnexpectedExit(c, p, boot, unexpected);
+                failed = guestEnded(c, p, ended, boot);
+                if (failed) phantom = inspectUnexpectedExit(c, p, boot, p.exitValue());
             } finally {
                 synchronized (exitLock) {
                     if (phantom) phantomKilledBoot = boot;
@@ -859,6 +858,7 @@ final class Kernel {
                     exitLock.notifyAll();
                 }
             }
+            if (failed) guestFailed(c, p, boot, phantom);
         }, "ikernel-end");
         t.setDaemon(true);
         t.start();
@@ -936,22 +936,20 @@ final class Kernel {
         return End.UNKNOWN;
     }
 
-    /** Returns the child's exit status on an unexpected exit, or -1 if handled or stale. */
-    private static synchronized int guestEnded(Context app, Process child, File marker, int boot) {
-        if (process != child) return -1;
-        int status = child == null ? -1 : child.exitValue();
+    /** Does what iOS asked for as it ended. True: it asked for nothing, and guestFailed is to follow. */
+    private static synchronized boolean guestEnded(Context app, Process child, File marker, int boot) {
+        if (process != child) return false;
         End end;
         synchronized (bootLock) {
-            if (boot != generation) return -1;  // the marker may already belong to another guest
-            end = takeEnd(marker, status);
-            if (end != End.UNKNOWN || child == null) ++generation;
+            if (boot != generation) return false;  // the marker may already belong to another guest
+            end = takeEnd(marker, child == null ? -1 : child.exitValue());
+            if (end != End.UNKNOWN) ++generation;
         }
         if (end == End.UNKNOWN) {
-            if (child != null) closeVideo();  // leave unexpected exits to the boot watcher
-            else NativeStopwatch.stop();  // a reattached guest has no boot watcher
-            BackgroundService.dropAudio();
+            closeVideo();
+            NativeStopwatch.stop();
             WifiLink.stop();
-            return child != null ? status : -1;
+            return true;
         }
         boolean restart = end == End.RESTART;
         Log.i(TAG, "iOS ended itself: " + (restart ? "restart" : "shut down"));
@@ -960,7 +958,29 @@ final class Kernel {
         EndListener listener = onEnd;
         if (listener != null) listener.onEnd(restart);
         else if (restart) boot(app);
-        return -1;
+        return false;
+    }
+
+    /**
+     * iOS ended and nobody had asked for that: the activity on screen says so, unless another
+     * boot or a stop came first. With none there, the next one to come boots. What launchd left
+     * behind ends too: it would go on with its sound, and with a picture in which nothing opens.
+     */
+    private static synchronized void guestFailed(Context app, Process child, int boot, boolean phantom) {
+        if (process != child || boot != generation) return;
+        BootStats begun = stats;  // none for a system an earlier app process booted: it had come up
+        boolean ran = begun == null || begun.wasShown() || HomeReady.isSince(app, 0);
+        String why = phantom ? null : why(app);  // read before the others end, and log that
+        EndListener listener = onEnd;
+        if (listener != null) listener.onFailure(ran, phantom, why);
+        if (child == null) {
+            Log.w(TAG, "iOS, booted by an earlier app process, ended unexpectedly");
+            restart(app);  // all off: boot() would take what still answers the panel for iOS
+        } else {
+            boolean watch = Device.current(app) == Device.WATCH;
+            killAll(!watch, watch);  // a companion watch is a system of its own
+            BackgroundService.stop();  // last: it keeps this process going until all is done
+        }
     }
 
     private static long procStartTime(int pid) {
@@ -1022,7 +1042,9 @@ final class Kernel {
                 } else if (!loss.ended(panelAnswers(app), android.os.SystemClock.elapsedRealtime(), marker)) {
                     continue;
                 }
-                guestEnded(app, null, marker, boot);
+                synchronized (Kernel.class) {  // no boot in between: it would take what is left for iOS
+                    if (guestEnded(app, null, marker, boot)) guestFailed(app, null, boot, false);
+                }
                 return;
             }
         }, "ikernel-reattach-watch");
@@ -1303,7 +1325,7 @@ final class Kernel {
 
     private static void killAll() {
         closeVideo();  // new boot, device switch or shutdown
-        killAll(WatchActivity.companion);
+        killAll(!WatchActivity.companion, true);
     }
 
     // The native launcher and GPU helpers run in the device home (or its gpu
@@ -1313,7 +1335,8 @@ final class Kernel {
         return cwd.endsWith("/files/watch") || cwd.endsWith("/files/watch/gpu");
     }
 
-    private static void killAll(boolean watchOnly) {
+    /** `watch`: the processes in the watch's home, a companion's too. `others`: those of the other devices. */
+    private static void killAll(boolean others, boolean watch) {
         long began = android.os.SystemClock.uptimeMillis();
         File[] entries = new File("/proc").listFiles();
         if (entries == null) return;
@@ -1341,7 +1364,7 @@ final class Kernel {
             }
             ++mine;
             try {
-                if (watchOnly && !watchProcess(e)) continue;
+                if (others != watch && watchProcess(e) != watch) continue;
                 String exe = exePath(Os.readlink("/proc/" + pid + "/exe"));
                 if (exe.endsWith("/libikernel.so")) {
                     android.os.Process.killProcess(pid);
