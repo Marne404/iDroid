@@ -60,6 +60,7 @@ bool copy_out(uint64_t dst, const void* src, size_t n) {
   return process_vm_writev(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
 }
 }  // namespace trap
+bool thread_cancel_due() { return false; }  // (a timed lock wait ends for a cancellation)
 }  // namespace idroid
 
 using namespace idroid;

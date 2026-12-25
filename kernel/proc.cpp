@@ -4071,7 +4071,9 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
     }
     if (!live) return trap::Sys::fail(d::ECHILD_);
     if (options & WNOHANG) return trap::Sys::ok(0);
-    if (thread_ending() || guest_signal_has_pending(thread)) return trap::Sys::fail(d::EINTR_);
+    // (wait4 and waitid are cancellation points: a cancellation that is due ends their wait.)
+    if (thread_ending() || thread_cancel_due() || guest_signal_has_pending(thread))
+      return trap::Sys::fail(d::EINTR_);
     if (wait_host) {
       // A published, specific child can be waited for directly. Do not
       // consume its status here. A competing waiter may win, so recheck
@@ -4081,7 +4083,8 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
       if (options & WUNTRACED) flags |= WSTOPPED;
       threads::BlockingGuard bg;
       if (waitid(P_PID, static_cast<id_t>(wait_host), &info, flags) < 0) {
-        if (errno == EINTR && (thread_ending() || guest_signal_has_pending(thread))) return trap::Sys::fail(d::EINTR_);
+        if (errno == EINTR && (thread_ending() || thread_cancel_due() || guest_signal_has_pending(thread)))
+          return trap::Sys::fail(d::EINTR_);
         if (errno != EINTR && errno != ECHILD) return trap::Sys::fail(d::err(errno));
       }
       continue;

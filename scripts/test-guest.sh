@@ -21,6 +21,7 @@ if [ -z "$*" ]; then TESTS="$TESTS taskdyld"; fi
 if [ -z "$*" ]; then TESTS="$TESTS sigwait"; fi
 if [ -z "$*" ]; then TESTS="$TESTS cpunumber"; fi
 if [ -z "$*" ]; then TESTS="$TESTS clockrate"; fi
+if [ -z "$*" ]; then TESTS="$TESTS threadcancel"; fi
 if [ "${IDROID_PREPARE:-}" != skip ]; then
   # The isolated HID tests stage themselves. Only prepare the shared system
   # (which stops a running shell guest) if a test actually needs it.

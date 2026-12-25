@@ -835,7 +835,7 @@ int wait_open(ThreadHost* th, int child, int receiver) {
     int result = proc::wait_helper(child, &status, true);
     if (result == child) return WIFEXITED(status) ? WEXITSTATUS(status) : EIO;
     if (result < 0 && errno != EINTR) return errno;
-    if (guest_signal_has_pending(th)) {
+    if (guest_signal_has_pending(th) || thread_cancel_due()) {  // (open is a cancellation point)
       kill(child, SIGKILL);
       while (proc::wait_helper(child, &status) < 0 && errno == EINTR) {}
       return EINTR;
@@ -2268,6 +2268,9 @@ Sys psynch_cvwait(const uint64_t* a) {
   // A mutex passed in had waiters when libpthread released it: the kernel hands it on
   // (XNU's mutexdrop) before the waiter sleeps.
   if (a[3]) psynch_mutexdrop(a[3]);
+  // A cancellation point, but one that gives the mutex up first: XNU has the wait itself end
+  // at once for a thread marked for cancellation (__pthread_testcancel(0)).
+  if (thread_cancel_due()) return Sys::fail(d::EINTR_);
   threads::BlockingGuard bg;
   long r = syscall(SYS_futex, u, FUTEX_WAIT, seen, tp, nullptr, 0);
   if (r < 0 && errno == EFAULT) return Sys::fail(d::EFAULT_);
@@ -4699,11 +4702,27 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           return Sys::ok();
       }
     }
+    case B___disable_threadsignal:
+      // libpthread's first step of ending a thread (_pthread_exit), before the cleanup
+      // handlers and the thread-specific data's destructors run: no signal is the thread's
+      // from here on, and no cancellation. XNU does not look at the argument.
+      if (c.th) thread_disable_signals(c.th);
+      return Sys::ok();
+    case B___pthread_markcancel: {
+      int err = thread_markcancel(static_cast<uint32_t>(a[0]));
+      return err ? Sys::fail(err) : Sys::ok();
+    }
+    case B___pthread_canceled: {
+      int err = c.th ? thread_canceled(c.th, static_cast<int>(a[0])) : d::EINVAL_;
+      return err ? Sys::fail(err) : Sys::ok();
+    }
     case B___semwait_signal: case B___semwait_signal_nocancel: {
       // (cond_sem, mutex_sem, timeout, relative, tv_sec, tv_nsec): nanosleep and the
       // legacy condition variables.
       uint32_t cond = static_cast<uint32_t>(a[0]), mutex = static_cast<uint32_t>(a[1]);
       if (mutex) ipc::semaphore_signal(mutex, false);
+      // As psynch_cvwait: the wait of a thread marked for cancellation ends before it begins.
+      if (n == B___semwait_signal && thread_cancel_due()) return Sys::fail(d::EINTR_);
       int64_t ns = -1;
       if (a[2]) {
         int64_t sec = static_cast<int64_t>(a[4]), nsec = static_cast<int64_t>(a[5]);

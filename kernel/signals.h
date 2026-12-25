@@ -82,6 +82,17 @@ struct ThreadHost {
   // refuses it (KERN_DENIED). A thread of no pthread (thread_create_running's) and the main
   // thread can be ended.
   int32_t pthread_made;
+  // pthread cancellation as the kernel keeps it: cancel.h's bits, which another thread marks,
+  // and which call the thread is in if that is a cancellation point (trap.cpp): the number
+  // of that call among the thread's cancellation points (cancel_calls), never 0, so that a
+  // thread which interrupts it can tell that call from the next one. cancel_kick is the
+  // interrupters' own: twice the number of threads that are at it (cancel_interrupt), and
+  // bit 0 from where one of them sends until the thread has taken what was sent
+  // (thread_cancel_settle).
+  uint32_t cancel;
+  uint32_t cancel_point;
+  uint32_t cancel_calls;
+  uint32_t cancel_kick;
   // Published during interruptible kernel futex waits (location wait and blocked Mach sends)
   // so signal delivery winning the race before FUTEX_WAIT invalidates the expected sequence.
   std::atomic<uint32_t>* location_wait;
@@ -157,7 +168,8 @@ inline constexpr int kDumpSignal = 30;  // SIGPWR, which no guest signal maps to
 inline constexpr int kSuspendSignal = 63;  // a real-time signal no guest signal maps to
 // thread_terminate's: as kSuspendSignal, and without SA_RESTART, so a wait the thread is
 // blocked in inside a system call ends (the waits that would take a message or an event look
-// at thread_ending() before they do).
+// at thread_ending() before they do). thread_markcancel interrupts a cancellation point with
+// it, and with kSuspendSignal a thread that is in none.
 inline constexpr int kTerminateSignal = 62;
 int thread_suspend_port(uint32_t port);
 int thread_resume_port(uint32_t port);
@@ -174,6 +186,26 @@ bool thread_ending();
 void end_if_terminating();
 // Request termination of all other guest threads. True once none remain.
 bool stop_exec_siblings();
+// pthread cancellation (cancel.h has the state and its rules).
+// __pthread_markcancel on the thread of this process that `port` names: 0, or ESRCH for a name
+// of no such thread. Marked for the first time while it takes cancellation, the cancellation
+// point the thread is blocked in is interrupted, as XNU's thread_abort_safely does, so that it
+// fails with EINTR and libsystem asks __pthread_canceled.
+int thread_markcancel(uint32_t port);
+// __pthread_canceled(action) by `th` itself: 0 or EINVAL.
+int thread_canceled(ThreadHost* th, int action);
+// __disable_threadsignal by `th` itself.
+void thread_disable_signals(ThreadHost* th);
+// `th` itself, which takes no signal any more (cancel::unmasked), blocks them on the host.
+void thread_refuse_signals(ThreadHost* th);
+// The calling thread is in a cancellation point, marked, and takes cancellation: the call
+// ends with EINTR where it would wait, and a wait of its that goes on when it is interrupted
+// ends. Never true in a call that is no cancellation point (a _nocancel twin).
+bool thread_cancel_due();
+// `th` itself, with cancel_kick set, as it leaves a cancellation point or has blocked its
+// signals: waits until nobody is interrupting it any more and takes what was sent, so that
+// none of it reaches a later call.
+void thread_cancel_settle(ThreadHost* th);
 // ARM_THREAD_STATE64 (flavor 6, 68 words) or ARM_THREAD_STATE (1, unified: 70 words) into
 // `out` (room for `*count` words); `*count` becomes the words written.
 int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_t* count);

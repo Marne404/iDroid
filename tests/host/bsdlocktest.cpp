@@ -5,6 +5,7 @@
 // - F_OFD_SETLK (90), F_OFD_SETLKW (91), F_OFD_GETLK (92), F_OFD_SETLKWTIMEOUT (93)
 // - Invalid lock type handling (EINVAL on valid fd, EBADF on invalid fd)
 // - Timed lock XNU semantics (attempts acquisition before consulting timeout)
+// - A timed lock that waits ends with EINTR for a thread cancellation that is due
 // - EFAULT propagation on copy_in/copy_out failure and address-overflow guard
 // - Shared read lock coexistence, exclusive write conflicts, non-overlapping ranges,
 //   unlocking, F_UNLCK queries matching XNU, and cross-process fork() contention.
@@ -33,7 +34,10 @@ bool g_fail_copy_in = false;
 bool g_fail_copy_out = false;
 int g_blocking_entries = 0;
 int g_blocking_exits = 0;
+bool g_canceled = false;
 }  // namespace
+
+bool thread_cancel_due() { return g_canceled; }
 
 namespace threads {
 static void test_enter(bool* active) {
@@ -263,6 +267,13 @@ static void test_ofd_lock_semantics(const char* path) {
   check(trap::do_fcntl_lock(fd2, kCmdOfdSetLkWTimeout, addr_of(&ft_zero)).err == d::ETIMEDOUT_ &&
             g_blocking_entries == before_zero,
         "F_OFD_SETLKWTIMEOUT with zero timeout returns ETIMEDOUT without sleeping");
+
+  // fcntl is a cancellation point: a cancellation that is due ends a timed lock that waits.
+  DFlockTimeout ft_canceled{{0, 32, 0, kWrLck, SEEK_SET}, {60, 0}};
+  g_canceled = true;
+  check(trap::do_fcntl_lock(fd2, kCmdOfdSetLkWTimeout, addr_of(&ft_canceled)).err == d::EINTR_,
+        "F_OFD_SETLKWTIMEOUT that waits returns EINTR for a cancellation that is due");
+  g_canceled = false;
 
   // Unlock OFD1; now OFD2 can acquire write lock via timed command immediately.
   DFlock un1{0, 32, 0, kUnLck, SEEK_SET};

@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "cancel.h"
 #include "commpage.h"
 #include "darwin.h"
 #include "gen/trap_names.inc"
@@ -63,6 +64,11 @@ static void call(ucontext_t* uc) {
   // Looking at the clock costs a third of the shortest traps: each thread does it at its first
   // one and then at every 16th.
   if (c.th && (c.th->traps++ & 15) == 0) commpage::quiescent_tick();
+  // A thread another one marked for cancellation takes no signal from then on. It has blocked
+  // them where the mark interrupted it, for as long as what it was doing left them so; from
+  // here, its next call, they stay blocked.
+  if (c.th && __builtin_expect(cancel::unmasked(__atomic_load_n(&c.th->cancel, __ATOMIC_RELAXED)), 0))
+    thread_refuse_signals(c.th);
   uint64_t* x = c.x();
   uint64_t num = x[16];
   // The ARM time traps use a 32-bit call number in w16. The guest never sleeps.
@@ -136,7 +142,27 @@ static void call(ucontext_t* uc) {
     }
     return;
   }
-  Sys r = bsd(c, n, a);
+  // A thread marked for cancellation does not begin a cancellation point: the call fails with
+  // EINTR, on which libsystem's stub asks __pthread_canceled and ends the thread. One marked
+  // later, while it is in the call, is interrupted there (thread_markcancel), which is why it
+  // says that it is in one, and in which, before it looks for the mark.
+  const cancel::Point point = c.th ? cancel::point(n, a[0]) : cancel::Point::kNone;
+  bool canceled = false;
+  if (point != cancel::Point::kNone) {
+    if (++c.th->cancel_calls == 0) c.th->cancel_calls = 1;
+    __atomic_store_n(&c.th->cancel_point, c.th->cancel_calls, __ATOMIC_SEQ_CST);
+    canceled = point == cancel::Point::kEntry &&
+               cancel::due(__atomic_load_n(&c.th->cancel, __ATOMIC_SEQ_CST));
+  }
+  Sys r = __builtin_expect(canceled, 0) ? Sys::fail(darwin::EINTR_) : bsd(c, n, a);
+  if (point != cancel::Point::kNone) {
+    // Out of the cancellation point, and then a look for threads that are interrupting it:
+    // they say so before they look at cancel_point (cancel_interrupt), so one of the two
+    // sees the other, and an interruption of this call does not reach the thread's next.
+    __atomic_store_n(&c.th->cancel_point, 0, __ATOMIC_SEQ_CST);
+    if (__builtin_expect(__atomic_load_n(&c.th->cancel_kick, __ATOMIC_SEQ_CST) != 0, 0))
+      thread_cancel_settle(c.th);
+  }
   ILOG(kTrap, "[%d] %s(%#llx, %#llx, %#llx, %#llx) = %s%#llx", c.th ? c.th->host_tid : 0,
        bsd_name(n), (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2],
        (unsigned long long)a[3], r.err ? "errno " : "",

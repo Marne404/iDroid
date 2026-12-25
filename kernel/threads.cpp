@@ -7,6 +7,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <semaphore.h>
+#include <signal.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -873,10 +874,15 @@ trap::Sys bsdthread_terminate(trap::Ctx& c, const uint64_t* a) {
   }
   if (gettid() == getpid()) {
     // The main thread (dispatch_main): a host leader that exits turns the process into
-    // a zombie in /proc while its threads run on. Park it instead.
+    // a zombie in /proc while its threads run on. Park it instead, with the mask it ended
+    // with, in which its signals are blocked (__disable_threadsignal). Not in pause(), which
+    // on Android waits with every signal open: the host hands a signal of the process's to
+    // this thread first, and nothing would come of it here.
+    sigset_t mask;
+    pthread_sigmask(SIG_SETMASK, nullptr, &mask);
     while (true) {
       end_if_terminating();
-      pause();
+      sigsuspend(&mask);
     }
   }
   if (t_worker && t_worker->constrained) {

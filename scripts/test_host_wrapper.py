@@ -55,6 +55,7 @@ EXPECTED_HOST_ORDER = [
     "deviceidtest",
     "iokittest",
     "scalertest",
+    "canceltest",
     "signtest",
     "sigpendingtest",
     "semtest",

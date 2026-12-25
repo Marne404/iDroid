@@ -14,6 +14,7 @@
 
 #include "darwin.h"
 #include "proc.h"
+#include "signals.h"
 #include "threads.h"
 
 namespace idroid::trap {
@@ -68,6 +69,7 @@ Sys do_fcntl_lock(int fd, int cmd, uint64_t arg) {
         nr = nanosleep(&delay, nullptr);
       }
       if (nr < 0 && errno != EINTR) return Sys::fail(d::err(errno));
+      if (thread_cancel_due()) return Sys::fail(d::EINTR_);  // (fcntl is a cancellation point)
     }
   }
   {
