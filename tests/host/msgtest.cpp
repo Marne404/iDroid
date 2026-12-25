@@ -2088,6 +2088,22 @@ static void mod_refs_bounds() {
   ipc::port_destroy(me, set);
 }
 
+// mach_port_deallocate of a port set ends the set, and nothing else of its members.
+static void deallocate_port_set() {
+  const int me = ipc::current_task();
+  const uint32_t p = ipc::port_allocate(1), set = ipc::port_allocate(3), other = ipc::port_allocate(3);
+  check(ipc::port_insert_member(p, set) == 0 && ipc::port_insert_member(p, other) == 0, "deallocate: a port in two sets");
+  check(ipc::port_deallocate(p) == 17, "deallocate: a receive right is not given up this way");
+  uint32_t type = 0, refs = 0;
+  check(ipc::port_deallocate(set) == 0 && ipc::port_type(set, &type) == 15 && ipc::port_deallocate(set) == 15,
+        "deallocate: the set and its name are gone");
+  check(ipc::port_get_refs(me, p, 1, &refs) == 0 && refs == 1 && ipc::port_get_refs(me, other, 3, &refs) == 0 && refs == 1,
+        "deallocate: its member and the other set are there");
+  check(ipc::port_extract_member(p, other) == 0, "deallocate: the port is still in the other set");
+  check(ipc::port_deallocate(other) == 0, "deallocate: an empty set");
+  ipc::port_destroy(me, p);
+}
+
 // Receive rights that lead back to their own queue: nobody can ever receive them, so the message
 // is destroyed with them and the ports end, as XNU ends them, instead of staying in the
 // system-wide table after their task. And rights nested deep, one port in the next one's queue,
@@ -2286,6 +2302,7 @@ int main(int argc, char** argv) {
   descriptor_validation(port);
   receive_copyout_failure();
   mod_refs_bounds();
+  deallocate_port_set();
   receive_rights_in_circles();
 
   sender_test(port);

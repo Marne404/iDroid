@@ -3752,6 +3752,13 @@ int port_deallocate_in(int t, uint32_t name) {
     if (port_alive(id, gen)) notify_send_once(id);
     return 0;
   }
+  if (e->pset) {
+    // A name of a port set has no count of references: the set ends with it, as with
+    // mach_port_mod_refs. Its members live on.
+    destroy_set(e->port);
+    free_name_in(t, name);
+    return 0;
+  }
   return 17;
 }
 }  // namespace
