@@ -10,12 +10,12 @@
 // and what is done about it is what holds when the thread opens its mask: a handler set
 // meanwhile takes it, an ignoring action set meanwhile discards it (discards_pending), and
 // otherwise its default is taken. The mask is the one the thread waits with while it is in
-// sigsuspend or pselect; in __sigwait it blocks every signal, and is woken to take one of
-// the set it waits for. A signal the thread leaves open is acted on at once: a caught one
-// is left pending in the same way and the thread is made to look (a host signal of
-// ikernel's own, kPostSignal, which carries nothing: the signal is where ikernel put it,
-// and gone from there once an action that ignores is set); one that ends the process ends
-// it from ikernel (the host's default would end it without ikernel's leave, and without
+// sigsuspend or pselect; asleep in __sigwait it blocks every signal, and that wait is given
+// the first of its set (kernel/sigwait.h). A signal the thread leaves open is acted on at
+// once: a caught one is left pending in the same way and the thread is made to look (a host
+// signal of ikernel's own, kPostSignal, which carries nothing: the signal is where ikernel
+// put it, and gone from there once an action that ignores is set); one that ends the process
+// ends it from ikernel (the host's default would end it without ikernel's leave, and without
 // the log saying who asked).
 //
 // The wake-up is only of use where the thread looks afterwards (wake below). In its own
@@ -24,14 +24,17 @@
 // signal returns there with the mask of that place, so the wake-up waits with the host
 // until then; a call that came by a branch has a last look of its own, which is run again.
 //
-// Not as in XNU: a signal whose default is to stop (SIGTSTP, SIGTTIN, SIGTTOU), SIGEMT
-// and a caught signal of a fault (SIGILL, SIGTRAP, SIGFPE, SIGBUS, SIGSEGV, SIGSYS, which
-// are ikernel's own on the host) are not sent; and a workqueue thread takes a signal like
-// any other, where XNU answers ENOTSUP until the thread allows it. libc's raise() goes on
-// to kill(getpid()) after ENOTSUP, which ikernel does not deliver without a handler, so
-// that answer would lose the signal.
+// Not as in XNU: a default of stopping (SIGTSTP, SIGTTIN, SIGTTOU) and SIGEMT's are not
+// taken; a caught SIGEMT, SIGINFO or signal of a fault (SIGILL, SIGTRAP, SIGFPE, SIGBUS,
+// SIGSEGV, SIGSYS, which are ikernel's own on the host) is not sent to a thread that has it
+// open; a stop and a SIGCONT that wait do not take each other back; and a workqueue thread
+// takes a signal like any other, where XNU answers ENOTSUP until the thread allows it.
+// libc's raise() goes on to kill(getpid()) after ENOTSUP, which ikernel does not deliver
+// without a handler, so that answer would lose the signal.
 #pragma once
 #include <cstdint>
+
+#include "sigwait.h"
 
 namespace idroid::threadkill {
 
@@ -50,6 +53,12 @@ constexpr Default default_of(int dsig) {
   }
 }
 
+// A default that ikernel does not take: a stop, and the end on SIGEMT, for which the host
+// has no signal.
+constexpr bool not_taken(int dsig) {
+  return default_of(dsig) == Default::kStop || dsig == 7 /*SIGEMT*/;
+}
+
 enum class Act {
   kDrop,     // nothing to do: ignored, or open with a default of ignoring
   kSend,     // caught and open: pending for the thread, which is made to look
@@ -61,28 +70,23 @@ enum class Act {
 
 // `handler` is the guest's sigaction for dsig (0 default, 1 ignored, else caught);
 // `deliverable` whether ikernel hands dsig to the host at all, and `blocked` whether the
-// thread named blocks dsig now.
+// thread named blocks dsig now. In XNU's order (psignal_internal): what the process ignores
+// is forgotten at once, blocked or not, but never SIGCONT, not even set to SIG_IGN; a
+// signal the thread blocks is held whatever its action, since a __sigwait may take it; and
+// only one that is open is asked for its action.
 constexpr Act decide(int dsig, uint64_t handler, bool deliverable, bool blocked) {
   if (dsig == 9 /*SIGKILL*/ || dsig == 17 /*SIGSTOP*/) return Act::kProcess;
-  if (handler == 1) return Act::kDrop;
-  if (handler > 1) return !deliverable ? Act::kLeft : blocked ? Act::kPend : Act::kSend;
-  switch (default_of(dsig)) {
-    case Default::kIgnore:
-      // Forgotten at once, blocked or not; only SIGCONT is held like another signal.
-      return blocked && dsig == 19 /*SIGCONT*/ ? Act::kPend : Act::kDrop;
-    case Default::kStop:
-      return Act::kLeft;
-    case Default::kEnd:
-      return blocked ? Act::kPend : Act::kEnd;
-  }
-  return Act::kLeft;
+  if (sigwait::ignores(dsig, handler, false)) return Act::kDrop;
+  if (blocked) return Act::kPend;
+  if (handler > 1) return deliverable ? Act::kSend : Act::kLeft;
+  if (dsig == 19 /*SIGCONT*/) return Act::kDrop;  // its default, and SIG_IGN
+  return not_taken(dsig) ? Act::kLeft : Act::kEnd;
 }
 
 // Whether the thread named is made to look at what was left pending for it: one that has
-// the signal open, and one that waits for it in __sigwait (`waited`), which blocks every
-// signal for that time and takes one of its set off what is pending (kernel/sigwait.h).
-constexpr bool wakes(Act act, bool waited) {
-  return act == Act::kSend || (act == Act::kPend && waited);
+// the signal open, and one asleep in __sigwait whose signal it is (`given`, sigwait::takes).
+constexpr bool wakes(Act act, bool given) {
+  return act == Act::kSend || (act == Act::kPend && given);
 }
 
 // What the handler of the wake-up does about a pending signal the thread has open, with
@@ -131,6 +135,12 @@ constexpr uint32_t handler_mask(uint32_t blocked, uint32_t action_mask, bool nod
 // does, and so does the default where that is to ignore.
 constexpr bool discards_pending(int dsig, uint64_t handler) {
   return handler == 1 || (handler == 0 && default_of(dsig) == Default::kIgnore);
+}
+
+// Whether nothing is done with this action when a mask opens on a pending signal, which
+// therefore ends no wait.
+constexpr bool does_nothing(int dsig, uint64_t handler) {
+  return discards_pending(dsig, handler) || (handler == 0 && not_taken(dsig));
 }
 
 }  // namespace idroid::threadkill

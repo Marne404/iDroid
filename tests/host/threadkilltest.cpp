@@ -16,6 +16,7 @@ namespace fastsvc = idroid::fastsvc;
 using idroid::threadkill::Act;
 using idroid::threadkill::decide;
 using idroid::threadkill::discards_pending;
+using idroid::threadkill::does_nothing;
 using idroid::threadkill::Default;
 using idroid::threadkill::default_of;
 using idroid::threadkill::handler_mask;
@@ -84,7 +85,8 @@ int main() {
     check(decide(dsig, kCaught, true, false) == Act::kSend, "caught and open goes to the thread");
     check(decide(dsig, kCaught, true, true) == Act::kPend, "caught and blocked waits");
   }
-  // Ignored: dropped, whatever the signal's default and the thread's mask.
+  // Ignored: dropped, whatever the signal's default and the thread's mask; but for SIGCONT,
+  // which XNU never counts among the ignored: a thread that blocks it holds it.
   for (int dsig : {15, 30, 23, 11})
     for (bool blocked : {false, true})
       check(decide(dsig, kIgnored, dsig != 11, blocked) == Act::kDrop, "ignored is dropped");
@@ -106,9 +108,22 @@ int main() {
   for (int dsig : {16, 20, 23, 28, 29})
     check(decide(dsig, kDefault, dsig != 29, true) == Act::kDrop, "a default of ignoring is not held");
   check(decide(19, kDefault, true, true) == Act::kPend, "a blocked SIGCONT is held");
-  // A default of stopping is not sent.
-  for (int dsig : {18, 21, 22})
-    check(decide(dsig, kDefault, true, false) == Act::kLeft, "a stop is not sent");
+  check(decide(19, kIgnored, true, true) == Act::kPend, "a blocked SIGCONT is held though it is ignored");
+  check(decide(19, kIgnored, true, false) == Act::kDrop, "an open SIGCONT that is ignored does nothing");
+  // A default of stopping, and SIGEMT's, is not taken where the thread has the signal open.
+  for (int dsig : {18, 21, 22, 7})
+    check(decide(dsig, kDefault, dsig != 7, false) == Act::kLeft, "a stop and SIGEMT are not sent");
+  // Any signal the process does not ignore is held for a thread that blocks it, whatever
+  // would be done with it: a sigwait may take it.
+  for (int dsig = 1; dsig <= 31; ++dsig) {
+    if (dsig == 9 || dsig == 17) continue;
+    for (bool deliverable : {false, true}) {
+      check(decide(dsig, kCaught, deliverable, true) == Act::kPend, "caught and blocked is held");
+      check(decide(dsig, kDefault, deliverable, true) ==
+                (default_of(dsig) == Default::kIgnore && dsig != 19 ? Act::kDrop : Act::kPend),
+            "not caught and blocked is held, but for a default of ignoring");
+    }
+  }
 
   // SIGKILL and SIGSTOP have no handler and no mask: the process's, whatever is recorded.
   for (uint64_t handler : {kDefault, kIgnored, kCaught}) {
@@ -118,7 +133,7 @@ int main() {
   // The signals of faults are ikernel's own on the host: a caught one is not sent, one
   // nobody catches ends the process like any other.
   for (int dsig : {4, 5, 8, 10, 11, 12}) {
-    check(decide(dsig, kCaught, false, false) == Act::kLeft, "a caught fault signal is not sent");
+    check(decide(dsig, kCaught, false, false) == Act::kLeft, "a caught fault signal is not sent to a thread that has it open");
     check(decide(dsig, kDefault, false, false) == Act::kEnd, "an uncaught fault signal ends the process");
     check(decide(dsig, kDefault, false, true) == Act::kPend, "a blocked fault signal waits");
   }
@@ -135,6 +150,14 @@ int main() {
   check(discards_pending(23, kDefault), "SIG_DFL for SIGIO forgets a pending one");
   check(!discards_pending(6, kDefault), "SIG_DFL for SIGABRT keeps a pending one");
   check(!discards_pending(15, kDefault), "SIG_DFL for SIGTERM keeps a pending one");
+
+  // What does nothing as a mask opens on it ends no wait: that, and a default that is not
+  // taken.
+  for (int dsig = 1; dsig <= 31; ++dsig) {
+    check(does_nothing(dsig, kIgnored) && !does_nothing(dsig, kCaught), "an ignored signal ends no wait, a caught one does");
+    const bool nothing = dsig == 7 || default_of(dsig) != Default::kEnd;
+    check(does_nothing(dsig, kDefault) == nothing, "nor one whose default ignores, stops or is SIGEMT's");
+  }
 
   // The wake-up in the thread's own code: a caught signal runs its handler, whoever left
   // it pending. One __pthread_kill left whose action is the default by now ends the
@@ -177,8 +200,8 @@ int main() {
   check(wake(false, false, false, true) == Wake::kHold, "in another handler it is kept with the host");
   check(wake(false, false, true, true) == Wake::kAgain, "past the last look it is never kept");
 
-  // Who is sent the wake-up: a thread that has the signal open, and one in __sigwait, which
-  // blocks every signal while it waits, for a signal of its set.
+  // Who is sent the wake-up: a thread that has the signal open, and one asleep in __sigwait,
+  // which blocks every signal for that time, for the one that wait is given.
   check(wakes(Act::kSend, false), "a thread with the signal open is made to look");
   check(!wakes(Act::kPend, false), "one that blocks it is not");
   check(wakes(Act::kPend, true), "unless it waits for the signal in sigwait");

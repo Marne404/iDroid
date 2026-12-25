@@ -15,9 +15,9 @@
 // Not as in XNU: XNU looks through the pending signals of every thread of the process. Here
 // the calling thread's soft bits and the process-wide ones are looked at, and what the host
 // holds for the thread and for the process; a soft bit of another thread is left to that
-// thread, which has the signal open and is about to run its handler. And where XNU's sleep
-// ends with ERESTART it answers the lowest signal of the set though none came; here a wait
-// answers only a signal it took.
+// thread, which has the signal open and is about to run its handler, or was named by
+// __pthread_kill. And where XNU's sleep ends with ERESTART it answers the lowest signal of
+// the set though none came; here a wait answers only a signal it took.
 //
 // The masks are Darwin's 32-bit sigset_t (bit dsig - 1), as ThreadHost::guest_sigmask. This
 // file knows nothing else of ikernel, so that tests/host/sigwaittest.cpp runs it as it is.
@@ -49,6 +49,14 @@ constexpr bool ignores(int dsig, uint64_t handler, bool host_ignores) {
   if (handler == 1) return true;
   if (handler != 0) return false;
   return host_ignores || dsig == 16 || dsig == 20 || dsig == 23 || dsig == 28 || dsig == 29;
+}
+
+// Whether a wait that sleeps for `set` and was given the signal `given` (0: none yet) is
+// given dsig, sent to its thread now: the first of the set is its signal, and a later one
+// is pending for the thread like any other (XNU's psignal_internal leaves only the signal
+// it wakes the thread for in uu_sigwait).
+constexpr bool takes(uint32_t set, int given, int dsig) {
+  return given == 0 && (set & bit(dsig)) != 0;
 }
 
 enum class From { kNone, kThread, kProcess, kHost };
@@ -93,16 +101,21 @@ Found lowest(uint32_t set, uint32_t thread_soft, uint32_t process_soft, const si
 //   bool ignored(int dsig)     the process ignores it now (ignores()): forgotten, not taken
 //   bool interrupted()         the thread is to leave the wait (EINTR)
 //   void dequeued(int dsig)    taken from the host, whose handler will not see it
-//   int wake()                 a host signal of the caller's own that is sent after a soft
-//                              bit was set for this thread, or 0: blocked like the others
-//                              and waited for with them, it only has the wait look again,
-//                              and one that comes between the look and the sleep ends the
-//                              sleep
+//   bool sleeps()              nothing was pending, and the wait goes to sleep: from the
+//                              first time on, a sender that sets soft bits of this thread
+//                              gives the wait its signal (takes()). False if one of the
+//                              set has been set since the look
+//   int given()                that signal, taken off the soft bits, or 0
+//   int wake()                 the host signal it sends with it, or 0: blocked like the
+//                              others and waited for with them, so that one which comes
+//                              before the sleep ends it
 //
 // Lowest number first holds for what is pending when this looks. A wait that sleeps takes
-// the signal that ends the sleep, as XNU's does (psignal_internal hands the sleeper that
-// one signal); of two that come in the same instant the host hands out the lower by its
-// own numbering.
+// the signal that ends the sleep, as XNU's does, and a later one stays pending: the soft
+// bits of the thread are not looked at again, and the one that was given is the answer
+// whatever its action is by then. Of two that come in the same instant the host hands out
+// the lower by its own numbering, and one that was given goes before one the host holds for
+// the process.
 template <class Env>
 int take(uint32_t set, uint32_t* thread_soft, uint32_t* process_soft, Env& env) {
   auto linux_of = [&](int dsig) { return env.linux_of(dsig); };
@@ -115,6 +128,7 @@ int take(uint32_t set, uint32_t* thread_soft, uint32_t* process_soft, Env& env) 
   if (const int wake = env.wake(); wake > 0) sigaddset(&waitable, wake);
   for (;;) {
     if (env.interrupted()) return 0;
+    if (const int given = env.given()) return given;
     sigset_t held;
     sigemptyset(&held);
     sigpending(&held);
@@ -141,6 +155,8 @@ int take(uint32_t set, uint32_t* thread_soft, uint32_t* process_soft, Env& env) 
         // waits for a signal as it wakes one that has it open), or until a signal of
         // ikernel's own interrupts (EINTR), for which the loop looks at env.interrupted().
         // With no signal of the set known to the host this only sleeps.
+        if (!env.sleeps()) continue;
+        thread_soft = nullptr;  // (the one of them that is this wait's is given from now on)
         lsig = sigtimedwait(&waitable, nullptr, nullptr);
       }
       if (lsig <= 0) {

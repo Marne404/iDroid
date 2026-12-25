@@ -1383,6 +1383,7 @@ ThreadHost* thread_prepare() {
   th->wait_sigmask = 0;
   th->wait_masked = 0;
   th->sigwait_set = 0;
+  th->sigwait_given = 0;
   th->sigsuspend_restore_mask = 0;
   th->sigsuspend_temp_mask = 0;
   th->has_sigsuspend_restore = 0;
@@ -2557,10 +2558,10 @@ int guest_sigprocmask(ThreadHost* th, int how, uint64_t set_addr, uint64_t oset_
   return 0;
 }
 
-// Pending signals that `blocked` leaves open and that the action now set ignores are
+// Pending signals that `blocked` leaves open and that do nothing with the action now set are
 // forgotten: a wait is not ended for a signal that does nothing, as XNU drops such a one
-// when it looks for a signal to take (issignal_locked) and sleeps on. A SIGCONT that
-// waited with its default is the case.
+// when it looks for a signal to take (issignal_locked) and sleeps on. A SIGCONT or a stop
+// that waited with its default is the case.
 static void forget_ignored_pending(ThreadHost* th, uint32_t blocked) {
   uint32_t pend = (th ? __atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE) : 0) |
                   __atomic_load_n(&g_pending_guest_sigs, __ATOMIC_ACQUIRE);
@@ -2570,7 +2571,7 @@ static void forget_ignored_pending(ThreadHost* th, uint32_t blocked) {
   SigActHold h;
   for (int dsig = 1; dsig <= 31; ++dsig) {
     const uint32_t bit = 1u << (dsig - 1);
-    if (!(pend & bit) || !threadkill::discards_pending(dsig, g_guest_actions[dsig].handler)) continue;
+    if (!(pend & bit) || !threadkill::does_nothing(dsig, g_guest_actions[dsig].handler)) continue;
     if (th) {
       __atomic_fetch_and(&th->pending_sigs, ~bit, __ATOMIC_ACQ_REL);
       __atomic_fetch_and(&th->sent_sigs, ~bit, __ATOMIC_ACQ_REL);
@@ -2706,8 +2707,9 @@ int guest_sigwait(ThreadHost* th, uint64_t set_addr, uint64_t sig_addr) {
 
   struct Env {
     ThreadHost* th;
-    // A fault signal and the ones with no host number never wait with the host: nothing
-    // makes them pending, and a wait for them alone sleeps until it is interrupted.
+    uint32_t set;
+    // A fault signal and the ones with no host number never wait with the host: only
+    // __pthread_kill makes them pending.
     int linux_of(int dsig) const {
       return is_deliverable_darwin_sig(dsig) ? proc::darwin_signal_to_linux(dsig) : 0;
     }
@@ -2734,18 +2736,33 @@ int guest_sigwait(ThreadHost* th, uint64_t set_addr, uint64_t sig_addr) {
       if (dsig == 20 /*SIGCHLD*/ && g_sigchld_autoreap.load(std::memory_order_acquire))
         proc::reap_auto_reaped_children();
     }
-    // __pthread_kill's, for a signal of the set that it left with this thread.
+    // What __pthread_kill reads of this thread, and gives it (guest_thread_kill): each in
+    // one piece against a sender, as XNU looks and goes to sleep under the lock it posts
+    // a signal under.
+    bool sleeps() const {
+      if (!th) return true;
+      SigPostHold h;
+      if (__atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE) & set) return false;
+      th->sigwait_set = set;
+      return true;
+    }
+    int given() const {
+      if (!th) return 0;
+      SigPostHold h;
+      const int dsig = th->sigwait_given;
+      if (dsig) __atomic_fetch_and(&th->pending_sigs, ~(1u << (dsig - 1)), __ATOMIC_ACQ_REL);
+      return dsig;
+    }
     int wake() const { return kPostSignal; }
-  } env{th};
+  } env{th, set};
 
   // Blocked on the host before the look for what is pending, as masked_wait does and for
   // the same reason; and all of them, not the set alone, because XNU blocks every signal
-  // outside the set while the thread waits (see sigwait::take). The guest's own mask stays
-  // as it is. What __pthread_kill reads of this thread is sigwait_set, for as long as the
-  // wait lasts: every signal is left pending as one the thread blocks, and for one of the
-  // set the thread is sent the wake-up, which is blocked here with the signals and waited
-  // for with them (guest_thread_kill). A signal the handler of a thread of ikernel's own
-  // puts into the process-wide set wakes nobody; no such thread has a guest signal open.
+  // outside the set while the thread waits (see sigwait::take). With them __pthread_kill's
+  // wake-up, which is waited for with the set. The guest's own mask stays as it is, and is
+  // what a sender goes by until the wait sleeps. A signal the handler of a thread of
+  // ikernel's own puts into the process-wide set wakes nobody; no such thread has a guest
+  // signal open.
   sigset_t all_deliv, saved_lmask;
   sigemptyset(&all_deliv);
   sigaddset(&all_deliv, kPostSignal);
@@ -2754,10 +2771,6 @@ int guest_sigwait(ThreadHost* th, uint64_t set_addr, uint64_t sig_addr) {
     if (lsig > 0) sigaddset(&all_deliv, lsig);
   }
   pthread_sigmask(SIG_BLOCK, &all_deliv, &saved_lmask);
-  if (th) {
-    SigPostHold h;
-    th->sigwait_set = set;
-  }
   int dsig;
   {
     threads::BlockingGuard bg;
@@ -2766,9 +2779,11 @@ int guest_sigwait(ThreadHost* th, uint64_t set_addr, uint64_t sig_addr) {
   if (th) {
     // The wait took its signal off what is pending and knows nothing of __pthread_kill's
     // notes on it: they go here, of every signal that is pending no more. (One sent again
-    // since has set its bit again, and keeps the notes of that.)
+    // since has set its bit again, and keeps the notes of that.) One the wait was given
+    // when it had its signal from the host already is pending like any other.
     SigPostHold h;
     th->sigwait_set = 0;
+    th->sigwait_given = 0;
     const uint32_t pending = __atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE);
     __atomic_fetch_and(&th->sent_sigs, pending, __ATOMIC_ACQ_REL);
     __atomic_fetch_and(&th->sent_open_sigs, pending, __ATOMIC_ACQ_REL);
@@ -2907,15 +2922,13 @@ int guest_thread_kill(ucontext_t* uc, uint32_t port, int dsig, bool* process) {
       auto* k = static_cast<Kill*>(ctx);
       if (!k->wanted) return;
       const uint32_t bit = 1u << (k->dsig - 1);
-      // A thread in __sigwait blocks every signal for the time of the wait, and takes one
-      // of its set itself (guest_sigwait).
-      const uint32_t waited = th->sigwait_set;
+      // A thread asleep in __sigwait blocks every signal, and the first of its set that is
+      // sent is the wait's (guest_sigwait).
       k->act = threadkill::decide(k->dsig, k->handler, k->deliverable,
-                                  waited != 0 || (blocked_now(th) & bit) != 0);
-      // SIGEMT has no host signal to end the process on.
-      if (k->lsig <= 0 && k->handler == 0 &&
-          (k->act == threadkill::Act::kEnd || k->act == threadkill::Act::kPend))
-        k->act = threadkill::Act::kLeft;
+                                  th->sigwait_set != 0 || (blocked_now(th) & bit) != 0);
+      const bool given = k->act == threadkill::Act::kPend &&
+                         sigwait::takes(th->sigwait_set, th->sigwait_given, k->dsig);
+      if (given) th->sigwait_given = k->dsig;
       if (k->act == threadkill::Act::kSend || k->act == threadkill::Act::kPend) {
         // Left with the thread, here and under SigPostHold, whether it blocks the signal
         // or not: an action that ignores, set after this, discards it under the same
@@ -2932,8 +2945,8 @@ int guest_thread_kill(ucontext_t* uc, uint32_t port, int dsig, bool* process) {
       // host number: that would carry the signal a second time, past an action that
       // ignores set meanwhile, and would meet the host's default once a handler for one
       // run has had its run. The calling thread itself looks as it leaves this call. A
-      // thread in __sigwait is woken the same way for a signal of its set.
-      if (threadkill::wakes(k->act, (waited & bit) != 0) && th != g_tls_th) {
+      // wait in __sigwait is woken the same way for the signal it was given.
+      if (threadkill::wakes(k->act, given) && th != g_tls_th) {
         if (syscall(SYS_tgkill, getpid(), th->host_tid, kPostSignal) != 0) k->err = errno;
       }
     }, &k);

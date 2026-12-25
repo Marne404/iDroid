@@ -40,8 +40,9 @@ constexpr int kHup = 1, kSegv = 11, kTerm = 15, kUsr1 = 30, kUsr2 = 31;
 // A signal of the host's that stands for one of ikernel's own (a suspension, a dump): it has
 // a handler, is never blocked, and no guest signal maps to it.
 static const int kOwn = SIGRTMIN + 1;
-// And one that stands for the wake-up a sender of a soft bit sends after it (__pthread_kill's):
-// it is blocked with the guest's signals where an environment names it, and waited for.
+// And one that stands for the wake-up of a sender that gives the wait its signal
+// (__pthread_kill): it is blocked with the guest's signals where an environment names it, and
+// waited for.
 static const int kWake = SIGRTMIN + 2;
 
 static int to_host(int dsig) {
@@ -65,28 +66,62 @@ struct Env {
   int looks = 0;
   uint32_t from_host = 0;
   int wake_sig = 0;
-  // A sender that comes right after a look has read the soft bits, and before the sleep:
-  // on the `late_at`th question for a host number (the first ones are asked before the
-  // wait looks at all, one for each signal of the set) it sets `late_bit` and sends the
-  // wake-up.
-  mutable int asked = 0;
-  int late_at = 0;
-  uint32_t* late_soft = nullptr;
-  uint32_t late_bit = 0;
-  int linux_of(int dsig) const {
-    if (late_at && ++asked == late_at) {
-      __atomic_fetch_or(late_soft, late_bit, __ATOMIC_RELEASE);
-      pthread_kill(pthread_self(), kWake);
-    }
-    return to_host(dsig);
+  // What a sender of soft bits and the wait share, under a lock as in ikernel
+  // (guest_thread_kill and guest_sigwait): the thread's soft bits, the set it sleeps for,
+  // and the signal it was given.
+  uint32_t* soft = nullptr;
+  uint32_t set = 0;
+  uint32_t asleep_for = 0;
+  int was_given = 0;
+  pthread_t thread = pthread_self();
+  pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+  // Such a sender's signal, between the look and the sleep, or once the wait has one from
+  // the host; 0: none. And two of them, SIGUSR2 and SIGUSR1, to a wait that was interrupted
+  // and is about to look again.
+  int before_sleep = 0, after_host = 0;
+  bool before_look = false;
+  void send_locked(int dsig) {
+    __atomic_fetch_or(soft, bit(dsig), __ATOMIC_RELEASE);
+    if (!sw::takes(asleep_for, was_given, dsig)) return;
+    was_given = dsig;
+    pthread_kill(thread, kWake);
   }
+  void send(int dsig) {
+    pthread_mutex_lock(&lock);
+    if (dsig) send_locked(dsig);
+    pthread_mutex_unlock(&lock);
+  }
+  bool sleeps() {
+    send(before_sleep);
+    before_sleep = 0;
+    pthread_mutex_lock(&lock);
+    const bool none = !soft || !(*soft & set);
+    if (none) asleep_for = set;
+    pthread_mutex_unlock(&lock);
+    return none;
+  }
+  int given() {
+    pthread_mutex_lock(&lock);
+    const int dsig = was_given;
+    if (dsig) *soft &= ~bit(dsig);
+    pthread_mutex_unlock(&lock);
+    if (!dsig && asleep_for && before_look) {
+      send(kUsr2);
+      send(kUsr1);
+    }
+    return dsig;
+  }
+  int linux_of(int dsig) const { return to_host(dsig); }
   int wake() const { return wake_sig; }
   bool ignored(int dsig) const { return (ignored_set & bit(dsig)) != 0; }
   bool interrupted() {
     ++looks;
     return stop.load();
   }
-  void dequeued(int dsig) { from_host |= bit(dsig); }
+  void dequeued(int dsig) {
+    from_host |= bit(dsig);
+    send(after_host);
+  }
 };
 
 // Every signal to_host names, as guest_sigwait blocks them before the wait looks.
@@ -127,8 +162,7 @@ static void sleep_ms(long ms) {
 }
 
 // A sender: after `delay_ms`, `first` to the process (or to `thread` if `own`), and then,
-// `gap_ms` later, `second` to the process if there is one. Before `first`, the bit `soft_bit`
-// in `soft` if there is one.
+// `gap_ms` later, `second` to the process if there is one.
 struct Send {
   long delay_ms;
   int first;
@@ -137,21 +171,43 @@ struct Send {
   long gap_ms;
   int second;
   Env* stop;
-  uint32_t* soft = nullptr;
-  uint32_t soft_bit = 0;
 };
 
 static void* sender(void* arg) {
   auto* s = static_cast<Send*>(arg);
   sleep_ms(s->delay_ms);
   if (s->stop) s->stop->stop.store(true);
-  if (s->soft) __atomic_fetch_or(s->soft, s->soft_bit, __ATOMIC_RELEASE);
   if (s->own) pthread_kill(s->thread, s->first);
   else if (s->first) kill(getpid(), s->first);
   if (s->second) {
     sleep_ms(s->gap_ms);
     kill(getpid(), s->second);
   }
+  return nullptr;
+}
+
+// A sender of soft bits: after 100 ms `first` and `second`, if there is one, in one piece, so
+// that both are there before the wait can look; then a signal of the host's to the process,
+// or an action set that ignores `first`, which forgets what is pending of it.
+struct Post {
+  Env* env;
+  int first, second;
+  int host = 0;
+  bool ignore = false;
+};
+
+static void* poster(void* arg) {
+  auto* p = static_cast<Post*>(arg);
+  sleep_ms(100);
+  pthread_mutex_lock(&p->env->lock);
+  p->env->send_locked(p->first);
+  if (p->second) p->env->send_locked(p->second);
+  if (p->host) kill(getpid(), p->host);
+  if (p->ignore) {
+    p->env->ignored_set = bit(p->first);
+    *p->env->soft &= ~bit(p->first);
+  }
+  pthread_mutex_unlock(&p->env->lock);
   return nullptr;
 }
 
@@ -190,6 +246,14 @@ int main() {
   check(discarded, "SIGURG, SIGCHLD, SIGIO, SIGWINCH, SIGINFO: ignored by default, not when caught");
   check(!sw::ignores(19, 0, false) && !sw::ignores(19, 1, false) && !sw::ignores(19, 0, true),
         "SIGCONT is never forgotten");
+
+  // The signal a wait is given while it sleeps: the first of its set.
+  const uint32_t both = bit(kUsr1) | bit(kUsr2);
+  check(sw::takes(both, 0, kUsr1) && sw::takes(both, 0, kUsr2), "a sleeping wait is given a signal of its set");
+  check(!sw::takes(both, 0, kTerm), "but none outside it");
+  check(!sw::takes(both, kUsr2, kUsr1), "nor a second one, though its number is lower");
+  check(!sw::takes(both, kUsr2, kUsr2), "nor the same one again, which is pending still");
+  check(!sw::takes(0, 0, kUsr1), "a thread that sleeps in no wait is given none");
 
   // Which pending signal, by Darwin's numbers.
   sigset_t none;
@@ -372,52 +436,107 @@ int main() {
     check(g_own.load() == 1 && env.looks >= 2, "its handler ran and the wait looked again");
   }
   {
-    // A soft bit set while the wait sleeps, and the wake-up after it: the wait takes the
-    // bit, and the wake-up's handler does not run (it is waited for, not let in).
+    // Signals a sender of soft bits sends while the wait sleeps. The wake-up it sends with
+    // the one it gives the wait is waited for: its handler does not run.
     struct sigaction wsa{};
     wsa.sa_handler = on_own_signal;
     sigaction(kWake, &wsa, nullptr);
     const int own_before = g_own.load();
-    Env env;
-    env.wake_sig = kWake;
-    Send s{100, kWake, true, pthread_self(), 0, 0, nullptr, &thread_soft, bit(kUsr1)};
-    pthread_t t;
-    timespec t0;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-    pthread_create(&t, nullptr, sender, &s);
-    int got = wait_as_kernel(bit(kUsr1), &thread_soft, &process_soft, env);
-    long ms = ms_since(t0);
-    pthread_join(t, nullptr);
-    check(got == kUsr1 && ms >= 90 && thread_soft == 0 && env.from_host == 0,
-          "a soft bit set while the wait sleeps is taken once its wake-up comes");
+    long ms = 0;
+    auto wait_for_post = [&](Post p, Env& env) {
+      env.wake_sig = kWake;
+      env.soft = &thread_soft;
+      env.set = both;
+      p.env = &env;
+      pthread_t t;
+      timespec t0;
+      clock_gettime(CLOCK_MONOTONIC, &t0);
+      if (p.first) pthread_create(&t, nullptr, poster, &p);
+      const int got = wait_as_kernel(both, &thread_soft, &process_soft, env);
+      ms = ms_since(t0);
+      if (p.first) pthread_join(t, nullptr);
+      return got;
+    };
+    {
+      Env env;
+      check(wait_for_post({nullptr, kUsr1, 0}, env) == kUsr1 && ms >= 90 && thread_soft == 0 && env.from_host == 0,
+            "a signal sent to the thread while the wait sleeps is taken");
+    }
+    {
+      Env env, next;
+      check(wait_for_post({nullptr, kUsr2, kUsr1}, env) == kUsr2 && thread_soft == bit(kUsr1),
+            "of two the first ends the wait, though the second is lower, and that one stays");
+      check(wait_for_post({nullptr, 0, 0}, next) == kUsr1 && thread_soft == 0, "for the next wait");
+    }
+    {
+      Env env;
+      check(wait_for_post({nullptr, kUsr2, kUsr2}, env) == kUsr2 && thread_soft == 0,
+            "the same signal twice is one");
+    }
+    {
+      Env env;
+      check(wait_for_post({nullptr, kUsr2, 0, 0, true}, env) == kUsr2 && thread_soft == 0,
+            "an action that ignores, set after the signal was sent, does not take it from the wait");
+    }
+    {
+      Env env;
+      check(wait_for_post({nullptr, kUsr2, 0, SIGUSR1}, env) == kUsr2 && host_pending(SIGUSR1) && env.from_host == 0,
+            "a signal the host holds besides stays there");
+      Env next;
+      check(wait_for_post({nullptr, 0, 0}, next) == kUsr1, "for the next wait");
+    }
     check(g_own.load() == own_before, "the wake-up is waited for: its handler does not run");
-    // The sender comes between the look and the sleep: the wake-up, blocked since before
-    // the look, is pending by then, and the sleep ends on it at once.
-    Env late;
-    late.wake_sig = kWake;
-    late.late_at = 2;
-    late.late_soft = &thread_soft;
-    late.late_bit = bit(kUsr1);
-    got = wait_as_kernel(bit(kUsr1), &thread_soft, &process_soft, late);
-    check(got == kUsr1 && thread_soft == 0 && late.looks == 2,
-          "a soft bit set between the look and the sleep ends the sleep");
-    // A wake-up with nothing behind it (its signal was taken before it came) is no signal.
-    Env idle;
-    idle.wake_sig = kWake;
-    Send s2{100, SIGUSR1, false, pthread_self(), 0, 0, nullptr};
-    sigset_t wake_set, saved;
-    sigemptyset(&wake_set);
-    sigaddset(&wake_set, kWake);
-    pthread_sigmask(SIG_BLOCK, &wake_set, &saved);
-    pthread_kill(pthread_self(), kWake);
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-    pthread_create(&t, nullptr, sender, &s2);
-    got = wait_as_kernel(bit(kUsr1), &thread_soft, &process_soft, idle);
-    ms = ms_since(t0);
-    pthread_join(t, nullptr);
-    pthread_sigmask(SIG_SETMASK, &saved, nullptr);
-    check(got == kUsr1 && ms >= 90 && idle.looks == 2, "a wake-up with no soft bit only has the wait look again");
-    check(g_own.load() == own_before, "(and is gone with that)");
+    {
+      // Two come as a wait that a signal of ikernel's own interrupted is about to look again.
+      Env env, next;
+      env.before_look = true;
+      Send s{100, kOwn, true, pthread_self(), 0, 0, nullptr};
+      pthread_t t;
+      pthread_create(&t, nullptr, sender, &s);
+      check(wait_for_post({nullptr, 0, 0}, env) == kUsr2 && thread_soft == bit(kUsr1),
+            "the first is the interrupted wait's too");
+      pthread_join(t, nullptr);
+      check(wait_for_post({nullptr, 0, 0}, next) == kUsr1 && thread_soft == 0, "and the second the next one's");
+    }
+    {
+      // One comes between the look and the sleep: it was pending before the wait slept, so
+      // the wait looks again.
+      Env env;
+      env.before_sleep = kUsr1;
+      check(wait_for_post({nullptr, 0, 0}, env) == kUsr1 && thread_soft == 0 && env.looks == 2,
+            "a signal sent between the look and the sleep is not slept over");
+    }
+    {
+      // One comes when the wait has its signal from the host already: it is left pending.
+      Env env;
+      env.after_host = kUsr2;
+      Send s{100, SIGUSR1, false, pthread_self(), 0, 0, nullptr};
+      pthread_t t;
+      pthread_create(&t, nullptr, sender, &s);
+      check(wait_for_post({nullptr, 0, 0}, env) == kUsr1 && thread_soft == bit(kUsr2),
+            "one sent after the host's signal ended the wait stays pending");
+      pthread_join(t, nullptr);
+      Env next;
+      check(wait_for_post({nullptr, 0, 0}, next) == kUsr2 && thread_soft == 0, "for the next wait");
+    }
+    {
+      // A wake-up with nothing behind it (its signal was taken before it came) is no signal.
+      const int before = g_own.load();
+      Env idle;
+      Send s{100, SIGUSR1, false, pthread_self(), 0, 0, nullptr};
+      sigset_t wake_set, saved;
+      sigemptyset(&wake_set);
+      sigaddset(&wake_set, kWake);
+      pthread_sigmask(SIG_BLOCK, &wake_set, &saved);
+      pthread_kill(pthread_self(), kWake);
+      pthread_t t;
+      pthread_create(&t, nullptr, sender, &s);
+      const int got = wait_for_post({nullptr, 0, 0}, idle);
+      pthread_join(t, nullptr);
+      pthread_sigmask(SIG_SETMASK, &saved, nullptr);
+      check(got == kUsr1 && ms >= 90 && idle.looks == 2, "a wake-up with nothing behind it only has the wait look again");
+      check(g_own.load() == before, "(and is gone with that)");
+    }
   }
   {
     // Unless the thread is to leave.

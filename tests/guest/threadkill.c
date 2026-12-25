@@ -14,7 +14,8 @@
 // when it is resumed if it was suspended, and as the call it was sent in comes back. A
 // handler runs under the mask of the wait its signal ended, and a call that a handler
 // interrupted on its way in is made as it was begun. A thread in sigwait takes a signal of
-// its set that is sent to it, and any other signal waits until that wait is over.
+// its set that is sent to it, the first of two and whatever its action, and any other
+// signal waits until that wait is over.
 #include <errno.h>
 #include <mach/mach.h>
 #include <pthread.h>
@@ -846,6 +847,132 @@ static void sigwait_holds_term(void) {
   usleep(2000000);
 }
 
+// In sigwait for sigwait_set once each time `go` goes on: `pending` is the number it was told,
+// `returned` how often it was. The thread blocks the set, but for a signal it is to leave
+// open, and sleeps nowhere else.
+static sigset_t sigwait_set;
+static int sigwait_left_open;
+static void* sigwaiting_on(void* arg) {
+  struct Worker* w = arg;
+  pthread_sigmask(SIG_BLOCK, &sigwait_set, NULL);
+  if (sigwait_left_open) block(sigwait_left_open, SIG_UNBLOCK);
+  atomic_store(&w->ready, 1);
+  for (int n = 0;; ++n) {
+    int got = 0;
+    while (atomic_load(&w->go) == n) {}
+    if (sigwait(&sigwait_set, &got)) got = -1;
+    atomic_store(&w->pending, got);
+    atomic_store(&w->returned, n + 1);
+  }
+}
+// Has it wait once more, and comes back when it sleeps in there.
+static void sigwait_asleep(pthread_t t, struct Worker* w) {
+  atomic_fetch_add(&w->go, 1);
+  for (int i = 0; i < 20000; ++i) {
+    thread_basic_info_data_t info;
+    mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+    if (thread_info(pthread_mach_thread_np(t), THREAD_BASIC_INFO, (thread_info_t)&info, &count)) break;
+    if (info.run_state == TH_STATE_WAITING) return;
+    usleep(100);
+  }
+  _exit(9);
+}
+// The number it was told, 0 if it was told none within a few seconds.
+static int sigwait_told(struct Worker* w) {
+  const int waits = atomic_load(&w->go);
+  for (int i = 0; i < 20000 && atomic_load(&w->returned) < waits; ++i) usleep(100);
+  return atomic_load(&w->returned) < waits ? 0 : atomic_load(&w->pending);
+}
+static void sigwait_for(int sig, int other) {
+  sigemptyset(&sigwait_set);
+  sigaddset(&sigwait_set, sig);
+  if (other) sigaddset(&sigwait_set, other);
+}
+// With SA_RESTART: without it XNU may end a wait that has its signal with EINTR for another.
+static void catch_restarting(int sig) {
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_handler = on_signal;
+  sa.sa_flags = SA_RESTART;
+  sigaction(sig, &sa, NULL);
+}
+
+// Two signals of the set right after each other: the first ends the wait, though the second
+// has the lower number and is there before the thread has run, and that one is the next
+// wait's. Where the thread has the first open, whose default ends the process, the wait it
+// ended has taken it.
+static void sigwait_takes_first(void) {
+  struct Worker w;
+  pthread_t t;
+  const int before = atomic_load(&runs);
+  signal(SIGUSR2, SIG_DFL);
+  catch_restarting(SIGUSR1);
+  sigwait_for(SIGUSR1, SIGUSR2);
+  sigwait_left_open = sigwait_open ? SIGUSR2 : 0;
+  start(&t, sigwaiting_on, &w);
+  for (int round = 0; round < 500; ++round) {
+    sigwait_asleep(t, &w);
+    pthread_kill(t, SIGUSR2);
+    pthread_kill(t, SIGUSR1);
+    if (sigwait_told(&w) != SIGUSR2) _exit(11);
+    atomic_fetch_add(&w.go, 1);
+    if (sigwait_told(&w) != SIGUSR1) _exit(12);
+  }
+  _exit(atomic_load(&runs) == before ? 0 : 13);
+}
+// One to the process and one to the thread, at varying distances: one wait takes the one,
+// and the next the other.
+static void sigwait_takes_both(void) {
+  struct Worker w;
+  pthread_t t;
+  catch_restarting(SIGUSR1);
+  catch_restarting(SIGUSR2);
+  sigwait_for(SIGUSR1, SIGUSR2);
+  sigwait_left_open = 0;
+  pthread_sigmask(SIG_BLOCK, &sigwait_set, NULL);  // (the process's is for the worker alone)
+  start(&t, sigwaiting_on, &w);
+  for (int round = 0; round < 500; ++round) {
+    sigwait_asleep(t, &w);
+    if (round & 1) kill(getpid(), SIGUSR1);
+    else pthread_kill(t, SIGUSR2);
+    for (volatile int i = 0; i < (round % 50) * 100; ++i) {}
+    if (round & 1) pthread_kill(t, SIGUSR2);
+    else kill(getpid(), SIGUSR1);
+    const int first = sigwait_told(&w);
+    atomic_fetch_add(&w.go, 1);
+    const int second = sigwait_told(&w);
+    if (first == second || first + second != SIGUSR1 + SIGUSR2) _exit(first ? 12 : 11);
+  }
+  _exit(0);
+}
+// A signal is the wait's whatever would be done with it otherwise, unless it is ignored:
+// sent before the wait to a thread that blocks it, or while the wait lasts, and though it is
+// ignored right after that. SIGCONT is never ignored so, not even with SIG_IGN.
+static const struct { int sig; void (*action)(int); } kWaited[] = {
+    {SIGCONT, SIG_IGN}, {SIGTSTP, SIG_DFL}, {SIGEMT, SIG_DFL}, {SIGSEGV, on_signal}, {SIGUSR1, SIG_DFL}};
+static unsigned waited;
+static void sigwait_takes_any(void) {
+  struct Worker w;
+  pthread_t t;
+  const int before = atomic_load(&runs), sig = kWaited[waited].sig;
+  sigwait_for(sig, 0);
+  sigwait_left_open = 0;
+  start(&t, sigwaiting_on, &w);
+  for (int round = 0; round < 60; ++round) {
+    signal(sig, kWaited[waited].action);
+    if (round % 3 == 0) {
+      pthread_kill(t, sig);
+      atomic_fetch_add(&w.go, 1);
+    } else {
+      sigwait_asleep(t, &w);
+      pthread_kill(t, sig);
+      if (round % 3 == 2) signal(sig, SIG_IGN);
+    }
+    if (sigwait_told(&w) != sig) _exit(20 + round % 3);
+  }
+  _exit(atomic_load(&runs) == before ? 0 : 13);
+}
+
 // Who a handler is told sent the signal.
 static atomic_int told_signo, told_code, told_pid;
 static void on_info(int sig, siginfo_t* si, void* uc) {
@@ -1047,6 +1174,18 @@ int main(void) {
   status = child_status(sigwait_holds_term);
   if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGTERM || strcmp(notes, "kw"))
     fail("sigwait: a signal outside its set ends the process once the wait is over", notes[0] * 256 + notes[1]);
+  for (sigwait_open = 0; sigwait_open < 2; ++sigwait_open) {
+    status = child_status(sigwait_takes_first);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+      fail("sigwait takes the first of two signals sent to its thread", sigwait_open * 65536 + status);
+  }
+  status = child_status(sigwait_takes_both);
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) fail("sigwait takes a signal of the process's and one of its thread's", status);
+  for (waited = 0; waited < sizeof kWaited / sizeof kWaited[0]; ++waited) {
+    status = child_status(sigwait_takes_any);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+      fail("sigwait takes a signal whatever its action", kWaited[waited].sig * 65536 + status);
+  }
 
   // The sender a handler is told, with si_code 0: this process for a signal that is open
   // when it is sent, and none for one that waited (XNU notes the sender only of a signal
