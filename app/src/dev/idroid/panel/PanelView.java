@@ -1588,7 +1588,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             // The panel disappears several seconds before launchd finishes Power Off.
             // Replaying the intro here makes the shutdown look like another boot.
             if (!mac && !watch) bootShown = true;
-            if (stats != null) stats.show();
+            if (stats != null) stats.show(); else Kernel.shown();
         }
         return shown(now);
     }

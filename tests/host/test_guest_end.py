@@ -29,6 +29,13 @@ REAL = [
     "private static synchronized boolean guestEnded(",
     "private static synchronized void guestFailed(",
     "private static void watchReattached(",
+    "private static final class Reattached ",
+    "static void shown(",
+    "private static boolean runsWithoutHandle(",
+    "private static void reattach(",
+    "static synchronized void shutdown(",
+    "private static void powerOff(",
+    "private static void stopDevice(",
 ]
 
 STUBS = {
@@ -41,8 +48,9 @@ STUBS = {
     "android/os/SystemClock.java": """package android.os;
         public class SystemClock {
             public static long elapsedRealtime() { return System.nanoTime() / 1000000; }
+            public static volatile boolean held;  // a watcher between two looks
             public static void sleep(long ms) {
-                try { Thread.sleep(Math.min(ms, 5)); } catch (InterruptedException e) { throw new AssertionError(e); }
+                try { do Thread.sleep(Math.min(ms, 5)); while (held); } catch (InterruptedException e) { throw new AssertionError(e); }
             }
         }""",
     "dev/idroid/panel/Stubs.java": """package dev.idroid.panel;
@@ -50,12 +58,15 @@ STUBS = {
         class BackgroundService { static volatile boolean running; static void stop() { running = false; } }
         class WifiLink { static void stop() {} }
         class NativeStopwatch { static void stop() {} }
+        class ExitReport { static void finish() {} }
+        class TorchLink { static void turnOff() {} }
         class HomeReady { static volatile boolean marker; static boolean isSince(Context c, long ms) { return marker; } }
         enum Device { PHONE, WATCH; static Device now = PHONE; static Device current(Context c) { return now; } }""",
 }
 
 KERNEL = r"""package dev.idroid.panel;
 import android.content.Context;
+import android.os.SystemClock;
 import android.util.Log;
 import java.io.File;
 import java.nio.file.Files;
@@ -69,6 +80,10 @@ final class Kernel {
     static final Object bootLock = new Object(), exitLock = new Object();
     static int analyzedBoot, phantomKilledBoot;
     static volatile BootStats stats;
+    static Reattached reattached;
+    static volatile int shownBoot = -1;
+    static String activeMacPanelSpec;
+    static File lastMacPanelFile;
     static volatile EndListener onEnd;
 
     // What the watchers do to the system, in order.
@@ -76,8 +91,7 @@ final class Kernel {
     static volatile boolean phantomKill, launchd;
     static volatile Runnable meanwhile;
     static void closeVideo() {}
-    static void shutdown(Context c) { did.add("shutdown"); BackgroundService.stop(); process = null; }
-    static void restart(Context c) { synchronized (bootLock) { ++generation; } shutdown(c); awaitPanelGone(c); }
+    static void stopForBoot(Context c) { did.add("shutdown, the companion too"); }
     static void awaitPanelGone(Context c) { did.add("await"); }
     static void boot(Context c) { did.add("boot"); }
     static void killAll(boolean others, boolean watch) { did.add("kill " + others + " " + watch); }
@@ -86,9 +100,10 @@ final class Kernel {
         if (meanwhile != null) meanwhile.run();
         return phantomKill;
     }
-    static boolean panelAnswers(Context c) { throw new AssertionError("launchd is known"); }
-    static long[] findInitialIkernelIdentity(Context c) { return new long[]{42, 7}; }
-    static boolean initialIkernelAlive(int pid, long start) { return launchd; }
+    // launchd is 42. A child of its, 43, outlives it and answers the panel.
+    static boolean panelAnswers(Context c) { return true; }
+    static long[] findInitialIkernelIdentity(Context c) { return launchd ? new long[]{42, 7} : new long[]{43, 8}; }
+    static boolean initialIkernelAlive(int pid, long start) { return pid == 43 || launchd; }
 
     __REAL__
 
@@ -135,12 +150,12 @@ final class Kernel {
         synchronized (Kernel.class) {
             did.clear();
             BackgroundService.running = launchd = true;
+            HomeReady.marker = false;
             process = null;
             stats = null;
+            check(runsWithoutHandle(new Context()), "a running system was not found");
+            reattach(new Context(), marker);
         }
-        int boot;
-        synchronized (bootLock) { boot = ++generation; }
-        watchReattached(new Context(), marker, boot);
         between.run();
         launchd = false;
         for (Thread t : Thread.getAllStackTraces().keySet()) if (t.getName().startsWith("ikernel-")) t.join(5000);
@@ -177,9 +192,9 @@ final class Kernel {
         Device.now = Device.PHONE;
 
         // iOS asked for it, in the file or in launchd's status.
-        run(marker, "exit 72", nothing, "shutdown", "off");
-        run(marker, "exit 82", nothing, "shutdown", "await", "restarted");
-        run(marker, "exit 1", () -> mark(marker, "halt\n"), "shutdown", "off");
+        run(marker, "exit 72", nothing, "shutdown, the companion too", "off");
+        run(marker, "exit 82", nothing, "shutdown, the companion too", "await", "restarted");
+        run(marker, "exit 1", () -> mark(marker, "halt\n"), "shutdown, the companion too", "off");
         check(!marker.exists(), "the marker was left to the next boot");
 
         // The user asked for it: the system was switched off, or another boot took its place ...
@@ -193,13 +208,41 @@ final class Kernel {
         onEnd = null;
         run(marker, "exit 5", nothing, "kill true false");
         check(!BackgroundService.running, "the service outlived iOS in the background");
-        run(marker, "exit 82", nothing, "shutdown", "await", "boot");
+        run(marker, "exit 82", nothing, "shutdown, the companion too", "await", "boot");
         onEnd = activity;
 
         // A system an earlier app process booted has no handle, and had come up.
-        reattached(marker, nothing, "stopped, why", "shutdown", "await");
+        // What it left behind goes, and the watch that runs beside a phone stays.
+        reattached(marker, () -> HomeReady.marker = true, "stopped, why", "kill true false", "await");
         check(!BackgroundService.running, "the service outlived a reattached iOS");
-        reattached(marker, () -> mark(marker, "restart\n"), "shutdown", "await", "restarted");
+        reattached(marker, () -> shown(), "stopped, why", "kill true false", "await");
+        // The app process was made anew while iOS was still starting.
+        reattached(marker, nothing, "did not start, why", "kill true false", "await");
+        Device.now = Device.WATCH;
+        reattached(marker, () -> shown(), "stopped, why", "kill false true", "await");
+        Device.now = Device.PHONE;
+        // The panel comes back while the system runs: the same watcher goes on, and knows what was shown.
+        reattached(marker, () -> {
+            synchronized (Kernel.class) {
+                shown();
+                int before = generation;
+                reattach(new Context(), marker);
+                check(generation == before, "a reconnect replaced the watcher");
+            }
+        }, "stopped, why", "kill true false", "await");
+        // It comes back between launchd's end and the watcher's next look: no child is taken for launchd.
+        reattached(marker, () -> {
+            SystemClock.held = true;
+            try { Thread.sleep(50); } catch (InterruptedException e) { throw new AssertionError(e); }
+            synchronized (Kernel.class) {
+                launchd = false;
+                check(!runsWithoutHandle(new Context()), "what launchd left behind was taken for iOS");
+                SystemClock.held = false;
+            }
+        }, "did not start, why", "kill true false", "await");
+        // Switched off, with no word to the watcher.
+        reattached(marker, () -> shutdown(new Context()), "shutdown, the companion too");
+        reattached(marker, () -> mark(marker, "restart\n"), "shutdown, the companion too", "await", "restarted");
         reattached(marker, () -> { synchronized (bootLock) { ++generation; } });
         System.out.println("guest end OK");
     }

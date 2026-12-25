@@ -52,6 +52,20 @@ final class Kernel {
     private static int analyzedBoot;
     private static int phantomKilledBoot;
 
+    /** A system an earlier app process booted: watchReattached looks after launchd's end. */
+    private static final class Reattached {
+        final int boot;  // the generation its watcher belongs to
+        final long[] launchd;  // pid and start time, or null: not found
+
+        Reattached(int boot, long[] launchd) {
+            this.boot = boot;
+            this.launchd = launchd;
+        }
+    }
+
+    private static Reattached reattached;  // guarded by Kernel.class; of the past where its boot is not `generation`
+    private static volatile int shownBoot = -1;  // the generation whose iOS the panel showed with no BootStats
+
     enum State { NO_FIRMWARE, RUNNING, FAILED }
 
     /** The last boot needed a working GPU host. Setup checks the device separately. */
@@ -95,7 +109,7 @@ final class Kernel {
         if (shuttingDown) return false;
         if (process != null && process.isAlive()) return false;
         if (!Setup.needed(c)) return false;
-        if (process == null && hasFirmware(c) && panelAnswers(c)) return false;
+        if (hasFirmware(c) && runsWithoutHandle(c)) return false;
         synchronized (bootLock) { ++generation; }
         shutdown(c);
         return true;
@@ -131,9 +145,7 @@ final class Kernel {
         ExitReport.finish();
         NetworkLink.start(c, home(c));
         AndroidFolder.start(c, Device.current(c));
-        // A surviving guest child can still answer the panel after launchd was killed.
-        // Only trust the socket when we have no launchd handle (an earlier app process).
-        if (process == null && panelAnswers(c)) {
+        if (runsWithoutHandle(c)) {
             Device current = Device.current(c);
             if (current == Device.MAC) activeMacPanelSpec = savedMacPanelSpec(c);
             if ((current == Device.PHONE || current == Device.MAC) && video == null)
@@ -142,13 +154,8 @@ final class Kernel {
             // starts again only in a process that boots or reattaches, so restore it here
             // with the alarm choice that guest booted with.
             if (WatchActivity.companion) resumeClockRelay(c, new File(home(c), CLOCK_BOOT));
-            // No Process handle here, so only this watcher sees the guest end.
-            final int reattachBoot;
-            synchronized (bootLock) {
-                reattachBoot = ++generation;
-            }
             if (current.wifiBridge()) WifiLink.start(c);
-            watchReattached(c.getApplicationContext(), new File(home(c), "ikernel.reboot"), reattachBoot);
+            reattach(c.getApplicationContext(), new File(home(c), "ikernel.reboot"));
             return State.RUNNING;
         }
         WifiLink.stop();
@@ -968,19 +975,48 @@ final class Kernel {
      */
     private static synchronized void guestFailed(Context app, Process child, int boot, boolean phantom) {
         if (process != child || boot != generation) return;
-        BootStats begun = stats;  // none for a system an earlier app process booted: it had come up
-        boolean ran = begun == null || begun.wasShown() || HomeReady.isSince(app, 0);
+        BootStats begun = stats;  // none for a system an earlier app process booted
+        boolean ran = HomeReady.isSince(app, 0) || (begun != null ? begun.wasShown() : shownBoot == boot);
         String why = phantom ? null : why(app);  // read before the others end, and log that
         EndListener listener = onEnd;
         if (listener != null) listener.onFailure(ran, phantom, why);
         if (child == null) {
             Log.w(TAG, "iOS, booted by an earlier app process, ended unexpectedly");
-            restart(app);  // all off: boot() would take what still answers the panel for iOS
+            synchronized (bootLock) { ++generation; }
+            powerOff(app, false);
+            awaitPanelGone(app);  // with no handle, boot would take what still answers for iOS
         } else {
-            boolean watch = Device.current(app) == Device.WATCH;
-            killAll(!watch, watch);  // a companion watch is a system of its own
-            BackgroundService.stop();  // last: it keeps this process going until all is done
+            stopDevice(app);
         }
+        BackgroundService.stop();  // last: it keeps this process going until all is done
+    }
+
+    /** The panel shows an iOS that has no BootStats: if it ends now, it did not fail to start. */
+    static void shown() {
+        shownBoot = generation;
+    }
+
+    /**
+     * Whether the device's system runs, booted by an earlier app process. A child that launchd
+     * left behind can still answer the panel, so where launchd is known the socket is not enough.
+     */
+    private static boolean runsWithoutHandle(Context c) {
+        if (process != null) return false;
+        Reattached known = reattached;
+        if (known != null && known.boot == generation && known.launchd != null
+                && !initialIkernelAlive((int) known.launchd[0], known.launchd[1])) return false;
+        return panelAnswers(c);
+    }
+
+    /** Watches that system, for as long as it runs: a later start finds it already watched. */
+    private static void reattach(Context app, File marker) {
+        if (reattached != null && reattached.boot == generation) return;
+        final int boot;
+        synchronized (bootLock) {
+            boot = ++generation;
+        }
+        reattached = new Reattached(boot, findInitialIkernelIdentity(app));
+        watchReattached(app, marker, reattached);
     }
 
     private static long procStartTime(int pid) {
@@ -1028,8 +1064,9 @@ final class Kernel {
         }
     }
 
-    private static void watchReattached(Context app, File marker, int boot) {
-        final long[] identity = findInitialIkernelIdentity(app);
+    private static void watchReattached(Context app, File marker, Reattached system) {
+        final int boot = system.boot;
+        final long[] identity = system.launchd;
         Thread t = new Thread(() -> {
             BootWait.PanelLoss loss = new BootWait.PanelLoss();
             while (true) {
@@ -1043,7 +1080,8 @@ final class Kernel {
                     continue;
                 }
                 synchronized (Kernel.class) {  // no boot in between: it would take what is left for iOS
-                    if (guestEnded(app, null, marker, boot)) guestFailed(app, null, boot, false);
+                    if (reattached == system && guestEnded(app, null, marker, boot))
+                        guestFailed(app, null, boot, false);
                 }
                 return;
             }
@@ -1055,12 +1093,18 @@ final class Kernel {
     /** Powers the phone off: ends every guest process. */
     static synchronized void shutdown(Context c) {
         BackgroundService.stop();
+        powerOff(c, true);
+    }
+
+    /** shutdown, but for the background service. `companion`: a companion watch ends with its phone. */
+    private static void powerOff(Context c, boolean companion) {
         WifiLink.stop();
         ExitReport.finish();
         TorchLink.turnOff();
-        stopForBoot(c);
+        if (companion) stopForBoot(c); else stopDevice(c);
         stats = null;
         process = null;
+        reattached = null;
         activeMacPanelSpec = null;
         File f = lastMacPanelFile;
         if (f != null) f.delete();
@@ -1321,6 +1365,14 @@ final class Kernel {
             killAll();
             return null;
         });
+    }
+
+    /** Ends this device's processes alone: a phone's companion watch is a system of its own, and goes on. */
+    private static void stopDevice(Context c) {
+        NativeStopwatch.stop();
+        closeVideo();
+        boolean watch = Device.current(c) == Device.WATCH;
+        killAll(!watch, watch);
     }
 
     private static void killAll() {

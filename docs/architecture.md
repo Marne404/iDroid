@@ -446,7 +446,8 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   want in launchd's exit status and in `ikernel.reboot`: the app closes, or boots iOS again. Any
   other end nobody asked for is a failure, whenever it comes. The background service stops, the
   processes launchd left behind end, and the panel says that iOS did not start or, where it had
-  come up, that it stopped, with the log's last word on it. Coming back to iDroid boots iOS.
+  come up, that it stopped, with the log's last word on it. A companion watch goes on. Coming
+  back to iDroid boots iOS.
 - **IPA installer (`InstallActivity.java`, `Installer.java`, `guest/installer/`).** Sharing
   or opening an `.ipa` with iDroid ("Install in iOS") unpacks the `.app` into an inbox in
   the root; the guest daemon `dev.idroid.installd` (`guest/installer/idroid-installd.m`)
