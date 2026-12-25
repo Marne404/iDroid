@@ -20,9 +20,17 @@ import (
 // ("descriptors must have descriptorIdentifiers"). PosterBoard then dies each time it starts,
 // for as long as iOS runs, and the configuration stays for the next boot.
 //
+// The role can be missing as well. PosterBoard deletes a provider's whole folder when it cannot
+// move a new version of a poster out of its temporary directory
+// (-[PBFPosterModelStoreCoordinator commitStagedWithError:]), and goes on to write versions into
+// configurations that have neither file. That session does not notice. The next one puts the role
+// back, which for a Clock poster is always the ambient one, and dies on the identifier in the
+// same start: a configuration without either has to go before that.
+//
 // quarantineBrokenPosters (`fwprep job`, before every boot) moves such a configuration out of
 // the store into brokenPostersDir; PosterBoard passes over a poster it no longer finds.
-// Nothing is deleted, and only an ambient Clock configuration with no identifier is touched.
+// Nothing is deleted, and only a Clock configuration with no identifier is touched, one that is
+// ambient or about to be.
 const (
 	brokenPostersDir  = "private/var/mobile/Library/iDroidBrokenPosters"
 	clockPosterID     = "com.apple.ClockPoster.ClockPosterExtension"
@@ -44,7 +52,10 @@ func quarantineBrokenPosters(root string) error {
 	for _, rel := range found {
 		dir := filepath.Join(root, filepath.FromSlash(rel))
 		role, err := os.ReadFile(filepath.Join(dir, posterRoleFile))
-		if err != nil || strings.TrimSpace(string(role)) != ambientPosterRole {
+		if err != nil && !os.IsNotExist(err) {
+			continue
+		}
+		if r := strings.TrimSpace(string(role)); r != "" && r != ambientPosterRole {
 			continue
 		}
 		// Only a configuration that is there to be loaded: one with its versions.
